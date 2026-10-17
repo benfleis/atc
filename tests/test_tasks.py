@@ -141,6 +141,16 @@ def main():
         assert len(lines) == 1 and "  A1  release  web/2026-10-12: Login fails" in lines[0], out
         assert run("log", "--cursor", "atc") == ""
 
+        # brief: fits the width; an untrailed commit is the human
+        (review / "notes.md").write_text("more\n")
+        run("commit", "reviews/2026-10-17/A1", "-m", "docs: " + "a very long subject " * 8, "--as", "A1")
+        lines = run("log", "--brief").splitlines()
+        assert all(len(line) <= 80 for line in lines), lines
+        assert lines[-1].endswith("…") and lines[-1][12:24].strip() == "A1", lines[-1]
+        assert (lines[0][12:24].strip(), lines[0][25:32].strip()) == ("me", "commit"), lines[0]
+        assert events()[0]["agent"] == "me"
+        assert run("log", "--oneline") == run("log", "--brief")
+
         run("check")
     print("ok")
 

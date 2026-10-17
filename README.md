@@ -51,7 +51,7 @@ this code.
 | `tasks block REF REF2... --as NAME` | `Status: blocked-by REF2; ...` |
 | `tasks note TOPIC TITLE --as NAME` | a new dated log entry; body from stdin |
 | `tasks commit PATH... -m MSG --as NAME` | commit these paths only, with an `Agent:` trailer |
-| `tasks log [--cursor NAME] [--wait \| --follow] [--json]` | commits as events since the cursor |
+| `tasks log [--cursor NAME] [--wait \| --follow] [--json \| --brief]` | commits as events since the cursor |
 
 Every command that writes also commits. For example:
 

@@ -95,7 +95,9 @@ Any agent may commit in the task-notes repo, by path only:
   manages (TODO files, `atc/claims.log`).
 - Never `git add -A`, `git add .` or `git commit -a`. The tree is shared: it holds other agents'
   half-written files and the user's edits.
-- Write a conventional commit message, with a trailer `Agent: <name>`.
+- Write a conventional commit message, with a trailer `Agent: <name>`. Every agent sets its
+  name, the orchestrator too (`Agent: ATC`). The human commits without the trailer: no trailer
+  means the human.
 - Do not change the repo's git config or hooks.
 
 `tasks commit` does all of this. The commands that write use it too.
@@ -107,7 +109,8 @@ commits, the log is the event stream (see [Events](#events)).
 
 ## Commands
 
-The agent name comes from `--as NAME` or `$TASKS_AGENT`; it must not contain spaces. Paths are
+The agent name comes from `--as NAME` or `$TASKS_AGENT`; it must not contain spaces. The
+commands that write refuse to run without it. Paths are
 absolute or relative to `$TASKS_DIR`.
 
 | command | does |
@@ -121,7 +124,7 @@ absolute or relative to `$TASKS_DIR`.
 | `tasks block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
 | `tasks note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
 | `tasks commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
-| `tasks log [--cursor NAME] [--wait \| --follow] [--json]` | prints events; see below. |
+| `tasks log [--cursor NAME] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
 
 `done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
 and refuse if it changed while they edited it; run them again. They do not release a claim:
@@ -137,7 +140,8 @@ first:
 ```
 
 - `time`: commit time, UTC, `YYYY-MM-DDTHH:MM:SSZ`.
-- `agent`: the `Agent:` trailer, else the commit author.
+- `agent`: the `Agent:` trailer; `me` (the human) if there is none. The git author is not used:
+  all commits on a box often share one.
 - `kind`: `claim`, `release`, `done`, `drop`, `block` or `note` for commits made by those
   commands (subject `chore(tasks): <kind> <ref>`); `commit` for anything else.
 - `ref-or-subject`: the ref for the kinds above, the subject line for `commit`.
@@ -145,6 +149,17 @@ first:
 
 `--json` prints one object per line with the keys `time`, `agent`, `kind`, `ref`, `files` (a
 list, for every kind) and `sha`.
+
+`--brief` (or `--oneline`) is for a small terminal: one line per event, at most 80 columns
+(`BRIEF_WIDTH` in the tool), no file list. Time (local, `HH:MM` today, else `MM-DD HH:MM`),
+agent and kind are fixed-width columns; the ref or subject fills the rest and ends in `…` when
+cut:
+
+```
+12:31       me           commit  docs(atc): queue spawn, reap and respawn tools…
+12:40       LOGIN-FIX    claim   web/2026-10-12: Login fails behind the proxy
+10-16 09:05 CI-REVIEW    done    web/2026-10-15: Move CI to the new runner
+```
 
 A **cursor** remembers the last event a consumer saw: `--cursor NAME` keeps the last-seen commit in
 `$XDG_STATE_HOME/atc/NAME` (default `~/.local/state/atc/NAME`). Without a cursor file, `log`

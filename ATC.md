@@ -48,6 +48,9 @@ Give each agent a short name for its task, upper case with dashes: `LOGIN-FIX`,
 `CI-REVIEW`, `SEARCH-v2` for a version of a long-lived thread. Use one name for the agent in
 the multiplexer, the agent session (so it can be resumed by name), and `tasks --as`.
 
+ATC itself always runs `tasks` with `--as ATC` (or `TASKS_AGENT=ATC`), so its commits carry
+`Agent: ATC`. Only the human commits without a name; `tasks log` shows those as `me`.
+
 ## Spawn
 
 1. Make a pane or tab in the multiplexer.

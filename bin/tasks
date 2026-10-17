@@ -11,7 +11,7 @@
   tasks note TOPIC TITLE --as NAME     append a log entry to TOPIC/TODO.md; body from stdin
   tasks commit PATH... -m MSG --as NAME
                                        commit these paths only, with an `Agent: NAME` trailer
-  tasks log [--cursor NAME] [--wait | --follow] [--json]
+  tasks log [--cursor NAME] [--wait | --follow] [--json | --brief]
                                        events (commits) since the cursor
 
 Every command that writes also commits what it wrote. REF is `<topic>/<date>: <title>`, as in
@@ -32,6 +32,8 @@ from pathlib import Path
 ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 CLAIMS = ROOT / "atc" / "claims.log"
 POLL_SECONDS = 2
+BRIEF_WIDTH = 80
+HUMAN = "me"
 GIT_TRIES = 5
 
 HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?|undated): (.+?)\s*$")
@@ -336,18 +338,18 @@ def events(since, until):
     """Commits in since..until, oldest first; since=None means all of history."""
     if until is None or since == until:
         return []
-    fmt = "%x1e%H%x1f%at%x1f%an%x1f%s%x1f%(trailers:key=Agent,valueonly,separator=%x2C)%x1f"
+    fmt = "%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Agent,valueonly,separator=%x2C)%x1f"
     rng = f"{since}..{until}" if since else until
     out = git("-c", "core.quotePath=false", "log", "--reverse", "--name-only", f"--format={fmt}", rng).stdout
     evs = []
     for rec in out.split("\x1e")[1:]:
-        sha, at, author, subject, agent, files = rec.split("\x1f")
+        sha, at, subject, agent, files = rec.split("\x1f")
         m = EVENT.match(subject)
         t = datetime.datetime.fromtimestamp(int(at), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         evs.append(
             {
                 "time": t,
-                "agent": agent.strip() or author,
+                "agent": agent.strip() or HUMAN,
                 "kind": m[1] if m else "commit",
                 "ref": m[2] if m else subject,
                 "files": [f for f in files.splitlines() if f],
@@ -364,10 +366,21 @@ def cursor_path(name):
     return Path(state_home) / "atc" / name
 
 
-def show(evs, as_json):
+def brief(ev):
+    """One line of at most BRIEF_WIDTH columns: local time, agent, kind, then the cut subject."""
+    t = datetime.datetime.strptime(ev["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).astimezone()
+    when = t.strftime("%H:%M" if t.date() == datetime.date.today() else "%m-%d %H:%M")
+    agent = ev["agent"] if len(ev["agent"]) <= 12 else ev["agent"][:11] + "…"
+    line = f"{when:<11} {agent:<12} {ev['kind']:<7} {ev['ref']}"
+    return line if len(line) <= BRIEF_WIDTH else line[: BRIEF_WIDTH - 1] + "…"
+
+
+def show(evs, args):
     for ev in evs:
-        if as_json:
+        if args.json:
             print(json.dumps(ev))
+        elif args.brief:
+            print(brief(ev))
         else:
             files = f"  [{', '.join(ev['files'])}]" if ev["kind"] == "commit" else ""
             print(f"{ev['time']}  {ev['agent']}  {ev['kind']}  {ev['ref']}{files}")
@@ -388,7 +401,7 @@ def cmd_log(args):
         while True:
             top = head()
             evs = events(since, top) if top != since else []
-            show(evs, args.json)
+            show(evs, args)
             if evs:
                 since = top
                 if cur:
@@ -456,7 +469,9 @@ def main():
     lg.add_argument("--cursor", help="remember the last event seen under this name")
     lg.add_argument("--wait", action="store_true", help="block until there is a new event, print, exit")
     lg.add_argument("--follow", action="store_true", help="like --wait, but keep going")
-    lg.add_argument("--json", action="store_true", help="one JSON object per event")
+    form = lg.add_mutually_exclusive_group()
+    form.add_argument("--json", action="store_true", help="one JSON object per event")
+    form.add_argument("--brief", "--oneline", action="store_true", help=f"one line of at most {BRIEF_WIDTH} columns")
     args = ap.parse_args()
     if args.cmd == "ready":
         cmd_ready(args)
