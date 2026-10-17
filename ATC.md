@@ -1,17 +1,21 @@
 # ATC: the orchestration role
 
-One host session is named **ATC** (air traffic control). It does not do the work. It sends work
-out to agents in [herdr](https://herdr.dev) panes, keeps the high-level talk with the user,
-tracks the agents, relays decisions, and commits their output to `state/tasks`.
+ATC stands for Air (or Agent) Traffic Control. One host agent session is named **ATC**. It does
+not do the work. It sends work out to agent sessions that run in panes of a terminal
+multiplexer, keeps the high-level talk with the user, tracks the agents, relays decisions, and
+commits their output to the task notes (`state/tasks`).
 
 The goal is one stable place for decisions, apart from the doing.
+
+Nothing here assumes a specific agent or multiplexer. The concrete commands for one setup are
+in [Example: Claude Code + herdr](#example-claude-code--herdr).
 
 ## Rules
 
 - **Delegate.** In ATC, prompt or spawn an agent rather than run a task in-session. Small
   checks are fine: status, reading an agent's output, committing.
-- **Pick the kind of agent.** Default to iso-claude (the sandbox). Use a native host session
-  only when the task needs host access or the web.
+- **Pick the kind of agent.** Default to a sandboxed agent. Use a native host session only when
+  the task needs host access or the web.
 - **Notify with pointers, not copies.** When an agent's output is for the user to read, say
   where it is ("read tab X", "see `reviews/<date>/<name>/report.md`"). Do not repeat it in ATC.
 - **Agents write files; the host commits.** Agents put their output in Markdown under
@@ -24,56 +28,81 @@ The goal is one stable place for decisions, apart from the doing.
 ## Naming
 
 Give each agent a short name for its task, upper case with dashes: `LOGIN-FIX`,
-`CI-REVIEW`, `SEARCH-v2` for a version of a long-lived thread. Use one name for the
-herdr agent, the Claude session (so `--resume NAME` works), and `tasks --as`.
+`CI-REVIEW`, `SEARCH-v2` for a version of a long-lived thread. Use one name for the agent in
+the multiplexer, the agent session (so it can be resumed by name), and `tasks --as`.
 
 ## Spawn
 
-Herdr finds an agent by the foreground process name of a pane. The `iso-claude` wrapper runs
-Claude as `claude` (`exec -a claude`), so herdr sees it. `herdr agent start` only runs a plain
-`claude`, so for iso-claude do it by hand:
+1. Make a pane or tab in the multiplexer.
+2. Start the agent in it, sandboxed or native, optionally resuming a session by name.
+3. Name the agent in the multiplexer.
+4. Give it the task. Say where to write output and where the stop point is (e.g. "do not push;
+   reply with a summary").
 
-1. Make a pane: `herdr tab create` or `herdr pane split`.
-2. Start the agent: `herdr pane run <pane> "iso-claude [--resume NAME]"`.
-3. Name it: `herdr agent rename <pane> NAME`.
-4. Give it the task: `herdr agent prompt NAME "..."`. Say where to write output and where the
-   stop point is (e.g. "do not push; reply with a summary").
-
-The sandbox gets no herdr socket on purpose: with the socket, an agent could `pane run`
-anything on the host.
+Do not give a sandboxed agent access to the multiplexer's control socket: with it, the agent
+could run any command in a host pane.
 
 ## Replay into a tab
 
-Text that ATC sends with `herdr agent prompt` shows in the target tab as plain user input: no
-Markdown, tables do not render. To show content to the user in an agent's tab, ask the agent to
-repeat it as its own reply.
+Text that ATC types into another agent's pane shows there as user input, which the agent's UI
+may not render (no Markdown, tables stay raw). To show content to the user in an agent's tab,
+ask the agent to repeat it as its own reply.
 
 ## Reap
 
 When an agent is done and its output is in files:
 
-1. Ask it to exit (`/exit`), or send the keys.
+1. Ask it to exit.
 2. Close the pane or tab only if ATC created it. Leave the user's own tabs alone.
 
 A reaped agent can still be resumed by name.
 
 ## Respawn after a stop
 
-Before a full stop (host reboot, container rebuild), write
-`state/tasks/atc/respawn-YYYY-MM-DD.md`: one row per running agent with its name, kind (iso or
-native), resume command and cwd. Also list agents reaped earlier that may come back.
+Before a full stop (host reboot, sandbox rebuild), write
+`state/tasks/atc/respawn-YYYY-MM-DD.md`: one row per running agent with its name, kind (sandbox
+or native), resume command and cwd. Also list agents reaped earlier that may come back.
 
 To bring each one back, in a fresh pane (a new shell loads the current env):
+
+1. Resume the session by name or id. Start a native session from its own cwd: agents often find
+   sessions by directory.
+2. Name the agent in the multiplexer again.
+
+## Gotchas
+
+- A stray key can interrupt an agent mid tool call. If a call shows as rejected, check what
+  actually ran before you assume nothing did.
+
+## Example: Claude Code + herdr
+
+One setup: [Claude Code](https://claude.com/claude-code) agents in
+[herdr](https://herdr.dev) panes. Sandboxed agents run through `iso-claude`, a wrapper that starts
+Claude Code in a shared Docker container.
+
+**Spawn.** Herdr finds an agent by the foreground process name of a pane. `iso-claude` runs
+Claude as `claude` (`exec -a claude`), so herdr sees it. `herdr agent start` only runs a plain
+`claude`, so for iso-claude do it by hand:
+
+```sh
+herdr tab create                      # or: herdr pane split
+herdr pane run <pane> "iso-claude [--resume NAME]"
+herdr agent rename <pane> NAME
+herdr agent prompt NAME "..."
+```
+
+**Reap.** Send `/exit` to the agent, then `herdr pane close` or `herdr tab close` if ATC made it.
+
+**Respawn.**
 
 - iso: `iso-claude --resume NAME`. iso sessions always start in `/opt/workspace`.
 - native: `cd` to its own cwd first, then `claude --resume NAME-or-id`. Claude looks up
   sessions by the real directory, so a resume from another cwd does not find it.
 - Then `herdr agent rename <pane> NAME`.
 
-## Gotchas
+**Replay.** Text sent with `herdr agent prompt` shows as plain user input in Claude Code; its own
+replies render as Markdown.
 
-- `ctrl+z` in an iso-claude pane suspends Claude inside the container, and the host shell's `fg`
-  cannot reach it. Find the pid with `docker exec iso-claude ps -eo pid,args`, then
-  `docker exec --user "$(id -u):$(id -g)" iso-claude kill -CONT <pid>`.
-- A stray key can interrupt an agent mid tool call. If a call shows as rejected, check what
-  actually ran before you assume nothing did.
+**Suspend.** `ctrl+z` in an iso-claude pane suspends Claude inside the container, and the host
+shell's `fg` cannot reach it. Find the pid with `docker exec iso-claude ps -eo pid,args`, then
+`docker exec --user "$(id -u):$(id -g)" iso-claude kill -CONT <pid>`.

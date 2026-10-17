@@ -1,13 +1,15 @@
 # atc
 
-Air traffic control for a box where several Claude Code agents work in parallel: a work queue
-over plain Markdown TODO files, and the conventions for one session that hands out the work.
+ATC stands for Air (or Agent) Traffic Control: tools and conventions for a box where several
+coding agents work in parallel. It has a work queue over plain Markdown TODO files, and the
+conventions for one agent session that hands out the work. It does not depend on a specific
+agent or terminal multiplexer.
 
 - **`bin/tasks`**: lists ready work, records claims, and checks TODO files for refs and
   `Status:` lines that do not resolve. A single Python 3 file, standard library only.
 - **[SPEC.md](SPEC.md)**: the TODO file format that `tasks` reads.
-- **[ATC.md](ATC.md)**: the orchestration role: one host session delegates to agents in herdr
-  panes and keeps the high-level talk.
+- **[ATC.md](ATC.md)**: the orchestration role: one host session delegates to agents in
+  multiplexer panes and keeps the high-level talk. Ends with an example for Claude Code + herdr.
 
 ## Layout
 
