@@ -5,8 +5,9 @@ coding agents work in parallel. It has a work queue over plain Markdown TODO fil
 conventions for one agent session that hands out the work. It does not depend on a specific
 agent or terminal multiplexer.
 
-- **`bin/tasks`**: lists ready work, records claims, and checks TODO files for refs and
-  `Status:` lines that do not resolve. A single Python 3 file, standard library only.
+- **`bin/tasks`**: lists ready work, records claims, closes and adds entries, commits by path,
+  and streams those commits as events. A single Python 3 file, standard library only; it needs
+  `git`.
 - **[SPEC.md](SPEC.md)**: the TODO file format that `tasks` reads.
 - **[ATC.md](ATC.md)**: the orchestration role: one host session delegates to agents in
   multiplexer panes and keeps the high-level talk. Ends with an example for Claude Code + herdr.
@@ -15,13 +16,14 @@ agent or terminal multiplexer.
 
 ```
 bin/tasks     the queue tool
-SPEC.md       TODO.md format, Status values, refs, claims, commands
+tests/        end-to-end test of bin/tasks on a throwaway repo
+SPEC.md       TODO.md format, Status values, refs, claims, commits, commands, events
 ATC.md        how the ATC session spawns, tracks, reaps and respawns agents
 ```
 
 ## Install
 
-The tool reads `$TASKS_DIR` (default `/opt/workspace/state/tasks`). Put `bin/` on your `PATH`:
+The tool works on `$TASKS_DIR` (default `/opt/workspace/state/tasks`), a git work tree. Put `bin/` on your `PATH`:
 
 ```sh
 export PATH="/opt/workspace/config/atc/bin:$PATH"
@@ -38,10 +40,26 @@ this code.
 
 ## Use
 
+| command | does |
+| --- | --- |
+| `tasks ready [-p N] [--all]` | P0 and P1 work (to PN) that nobody holds and nothing blocks |
+| `tasks check` | entries and refs that do not parse or resolve; run after each edit |
+| `tasks claim REF --as NAME` | take an entry before you start on it |
+| `tasks release REF --as NAME` | give it back |
+| `tasks done REF WHY --as NAME` | `Status: done WHY` |
+| `tasks drop REF WHY --as NAME` | `Status: dropped WHY` |
+| `tasks block REF REF2... --as NAME` | `Status: blocked-by REF2; ...` |
+| `tasks note TOPIC TITLE --as NAME` | a new dated log entry; body from stdin |
+| `tasks commit PATH... -m MSG --as NAME` | commit these paths only, with an `Agent:` trailer |
+| `tasks log [--cursor NAME] [--wait \| --follow] [--json]` | commits as events since the cursor |
+
+Every command that writes also commits. For example:
+
 ```sh
-tasks ready                       # P0 and P1 work that nobody holds
 tasks claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
-tasks check                       # after each edit to a TODO file
+tasks commit reviews/2026-10-17/LOGIN-FIX -m 'docs(reviews): login proxy repro' --as LOGIN-FIX
+tasks done 'web/2026-10-12: Login fails' fixed in 3f2a9c1 --as LOGIN-FIX
+tasks log --wait --cursor atc     # in another session: blocks until the next commit
 ```
 
 See [SPEC.md](SPEC.md) for the rest.
@@ -62,4 +80,10 @@ hand, without an install:
 
 ```sh
 uvx pre-commit run --all-files
+```
+
+Run the tests (a throwaway repo in a temp dir; takes a few seconds for the `--wait` case):
+
+```sh
+python3 tests/test_tasks.py
 ```

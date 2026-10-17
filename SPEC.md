@@ -1,15 +1,16 @@
 # Task notes format
 
 `bin/tasks` reads a tree of plain Markdown TODO files and treats them as a work queue. This file
-describes that format. People and agents edit the files by hand; the tool only reads them, and
-writes only the claims log.
+describes that format, the commit rule for the tree, and the commands. People and agents edit the
+files by hand or through `tasks`; each `tasks` command that writes also commits what it wrote.
 
 ## Layout
 
 ```
-$TASKS_DIR/                 default /opt/workspace/state/tasks
+$TASKS_DIR/                 a git work tree; default /opt/workspace/state/tasks
   <topic>/TODO.md           one per long-lived topic
   atc/claims.log            who holds which entry
+  reviews/<date>/<name>/    agent output, by date and agent (a convention; tasks does not read it)
 ```
 
 A topic is the name of its directory: `[A-Za-z0-9_.-]+`. Only `*/TODO.md` one level down is read.
@@ -79,23 +80,80 @@ Claims are not in the TODO files. `atc/claims.log` is an append-only log, one ev
 ```
 
 The last event for a ref wins. The tool writes the full title, takes a file lock while it
-appends, and refuses:
+appends, commits the append, and refuses:
 
 - a claim on an entry another agent holds, or on a closed entry;
 - a release by an agent that does not hold the entry.
 
 Lines that do not have this shape (e.g. a `#` header) are ignored.
 
+## Commits
+
+Any agent may commit in the task-notes repo, by path only:
+
+- Commit only your own output (`reviews/<date>/<name>/`, or your task dir) and the files `tasks`
+  manages (TODO files, `atc/claims.log`).
+- Never `git add -A`, `git add .` or `git commit -a`. The tree is shared: it holds other agents'
+  half-written files and the user's edits.
+- Write a conventional commit message, with a trailer `Agent: <name>`.
+- Do not change the repo's git config or hooks.
+
+`tasks commit` does all of this. The commands that write use it too.
+
+Why agents commit and not only the host: the host already runs code that sandboxed agents wrote
+(builds, tests), so host-only commits add no safety. They only cost round trips, and they turn
+the log into one author's batches, so it no longer tells who did what and when. With per-agent
+commits, the log is the event stream (see [Events](#events)).
+
 ## Commands
 
-The agent name comes from `--as NAME` or `$TASKS_AGENT`; it must not contain spaces.
+The agent name comes from `--as NAME` or `$TASKS_AGENT`; it must not contain spaces. Paths are
+absolute or relative to `$TASKS_DIR`.
 
 | command | does |
 | --- | --- |
 | `tasks ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
-| `tasks claim REF --as NAME` | claims an entry. Do this before you start on it. |
-| `tasks release REF --as NAME` | gives a claim back. Or close the entry with its `Status:`. |
 | `tasks check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. |
+| `tasks claim REF --as NAME` | claims an entry. Do this before you start on it. |
+| `tasks release REF --as NAME` | gives a claim back. |
+| `tasks done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
+| `tasks drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
+| `tasks block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
+| `tasks note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
+| `tasks commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
+| `tasks log [--cursor NAME] [--wait \| --follow] [--json]` | prints events; see below. |
+
+`done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
+and refuse if it changed while they edited it; run them again. They do not release a claim:
+`ready` skips closed entries anyway.
+
+## Events
+
+Each commit in the task-notes repo is an event. `tasks log` prints one line per event, oldest
+first:
+
+```
+<time>  <agent>  <kind>  <ref-or-subject>  [<files>]
+```
+
+- `time`: commit time, UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+- `agent`: the `Agent:` trailer, else the commit author.
+- `kind`: `claim`, `release`, `done`, `drop`, `block` or `note` for commits made by those
+  commands (subject `chore(tasks): <kind> <ref>`); `commit` for anything else.
+- `ref-or-subject`: the ref for the kinds above, the subject line for `commit`.
+- `[<files>]`: the changed files, shown for `commit` only.
+
+`--json` prints one object per line with the keys `time`, `agent`, `kind`, `ref`, `files` (a
+list, for every kind) and `sha`.
+
+A **cursor** remembers the last event a consumer saw: `--cursor NAME` keeps the last-seen commit in
+`$XDG_STATE_HOME/atc/NAME` (default `~/.local/state/atc/NAME`). Without a cursor file, `log`
+shows all of history; each run then moves the cursor to the newest event it printed.
+
+- `--wait` blocks until there is at least one event after the cursor, prints the events, moves
+  the cursor, and exits. Without `--cursor` it waits for commits after the current one. It
+  polls `HEAD` every 2 s; it does not watch files.
+- `--follow` repeats `--wait` until interrupted, for a person at a terminal.
 
 ## Example
 
@@ -136,5 +194,7 @@ $ tasks ready --all
 P0  web        ready    2026-10-12: Login fails behind the proxy
 P1  web        blocked  2026-10-15: Move CI to the new runner  <- ops/2026-10-14: New runner pool
 $ tasks claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
-claim web/2026-10-12: Login fails behind the proxy
+3f1e2d4 chore(tasks): claim web/2026-10-12: Login fails behind the proxy
+$ tasks log | tail -1
+2026-10-17T12:30:05Z  LOGIN-FIX  claim  web/2026-10-12: Login fails behind the proxy
 ```
