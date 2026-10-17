@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 CLAIMS = ROOT / "atc" / "claims.log"
 POLL_SECONDS = 2
-BRIEF_WIDTH = 80
+BRIEF_WIDTH = 100
 HUMAN = "me"
 GIT_TRIES = 5
 
