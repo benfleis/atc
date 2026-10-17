@@ -1,36 +1,52 @@
 #!/usr/bin/env -S python3 -I
-"""Work queue over the $TASKS TODO files (rules: config/agents/AGENTS.md, "Task notes").
+"""Work queue over the $TASKS_DIR TODO files (format: SPEC.md in the atc repo).
 
-  tasks ready [-p N] [--all]     prioritised items that nobody holds and nothing blocks
-  tasks claim REF --as NAME      record a claim in atc/claims.log; refuses a ref held by another
-  tasks release REF --as NAME    give the claim back
-  tasks check                    report entries and refs that do not parse or resolve
+  tasks ready [-p N] [--all]           prioritised items that nobody holds and nothing blocks
+  tasks check                          report entries and refs that do not parse or resolve
+  tasks claim REF --as NAME            claim an entry in atc/claims.log; refuses a ref held by another
+  tasks release REF --as NAME          give the claim back
+  tasks done REF WHY --as NAME         set `Status: done WHY`
+  tasks drop REF WHY --as NAME         set `Status: dropped WHY`
+  tasks block REF REF2... --as NAME    set `Status: blocked-by REF2; ...`
+  tasks note TOPIC TITLE --as NAME     append a log entry to TOPIC/TODO.md; body from stdin
+  tasks commit PATH... -m MSG --as NAME
+                                       commit these paths only, with an `Agent: NAME` trailer
+  tasks log [--cursor NAME] [--wait | --follow] [--json]
+                                       events (commits) since the cursor
 
-REF is `<topic>/<date>: <title>`, as in the entry heading; a unique prefix of the title is enough.
+Every command that writes also commits what it wrote. REF is `<topic>/<date>: <title>`, as in
+the entry heading; a unique prefix of the title is enough.
 """
 
 import argparse
 import datetime
 import fcntl
+import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 CLAIMS = ROOT / "atc" / "claims.log"
+POLL_SECONDS = 2
+GIT_TRIES = 5
 
 HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?|undated): (.+?)\s*$")
 PRIO = re.compile(r"^\*\*P(\d)\*\*")
 PRIO_ITEM = re.compile(r"^- (\d{4}-\d{2}(?:-\d{2})?|undated) (.+?)(?: -- |$)")
 STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
 REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
+NAME = re.compile(r"^[\w.-]+$")
+EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note) (.+)$")
 
 
 class Entry:
     def __init__(self, topic, date, title, line):
         self.topic, self.date, self.title, self.line = topic, date, title, line
-        self.status, self.arg = None, ""
+        self.status, self.arg, self.status_line = None, "", None
 
     @property
     def ref(self):
@@ -65,7 +81,7 @@ def parse(path):
             entries.append(cur)
         elif cur and cur.status is None and line:
             if m := STATUS.match(line):
-                cur.status, cur.arg = m[1], m[2]
+                cur.status, cur.arg, cur.status_line = m[1], m[2], n
             cur.status = cur.status or "missing"
     return entries, prios
 
@@ -90,6 +106,13 @@ def resolve(ref, entries):
     if len(hits) != 1:
         return None, f"{len(hits)} entries match {ref!r}"
     return hits[0], None
+
+
+def must_resolve(ref, entries):
+    e, err = resolve(ref, entries)
+    if err:
+        sys.exit(f"tasks: {err}")
+    return e
 
 
 STOP = {"the", "and", "for", "not", "with", "from", "into", "are", "has", "its", "all", "one"}
@@ -163,12 +186,68 @@ def agent_name(args):
     return name
 
 
+# --- git ---------------------------------------------------------------------------------------
+
+
+def git(*args, check=True):
+    """Run git in ROOT; retry while another process holds the index lock."""
+    for n in range(GIT_TRIES):
+        p = subprocess.run(["git", "-C", str(ROOT), *args], check=False, capture_output=True, text=True)
+        if p.returncode == 0 or "index.lock" not in p.stderr:
+            break
+        time.sleep(0.2 * (n + 1))
+    if check and p.returncode:
+        sys.exit(f"tasks: git failed:\n{(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def require_repo():
+    if git("rev-parse", "--is-inside-work-tree", check=False).returncode:
+        sys.exit(f"tasks: {ROOT} is not a git work tree")
+
+
+def repo_path(p):
+    """A path is absolute or relative to ROOT, and must name something inside ROOT, not ROOT itself."""
+    root = ROOT.resolve()
+    full = (root / p).resolve()
+    if p.startswith("-") or full == root or root not in full.parents:
+        sys.exit(f"tasks: refusing {p!r}: name files or dirs inside {ROOT}, not the whole tree")
+    return str(full.relative_to(root))
+
+
+def commit(paths, msg, agent):
+    """Commit only these paths, so other agents' half-written files stay out of the commit."""
+    rel = [repo_path(str(p)) for p in paths]
+    git("--literal-pathspecs", "add", "--", *rel)
+    p = git("--literal-pathspecs", "commit", "-q", "-m", msg, "--trailer", f"Agent: {agent}", "--", *rel, check=False)
+    if p.returncode:
+        out = (p.stdout + p.stderr).strip()
+        sys.exit(
+            f"tasks: nothing to commit in {' '.join(rel)}" if "nothing" in out else f"tasks: commit failed:\n{out}"
+        )
+    print(f"{git('rev-parse', '--short', 'HEAD').stdout.strip()} {msg.splitlines()[0]}")
+
+
+def replace_checked(path, text, before):
+    """Write text over path (tmp + rename), unless path changed since `before` was taken."""
+    tmp = path.with_name(f".{path.name}.tasks-{os.getpid()}")
+    tmp.write_text(text)
+    os.chmod(tmp, before.st_mode & 0o7777)
+    now = path.stat()
+    if (now.st_mtime_ns, now.st_size) != (before.st_mtime_ns, before.st_size):
+        tmp.unlink()
+        sys.exit(f"tasks: {path} changed while tasks was editing it; run again")
+    os.replace(tmp, path)
+
+
+# --- commands that write -----------------------------------------------------------------------
+
+
 def cmd_claim(args, op):
     agent = agent_name(args)
+    require_repo()
     entries, _ = load()
-    e, err = resolve(args.ref, entries)
-    if err:
-        sys.exit(f"tasks: {err}")
+    e = must_resolve(args.ref, entries)
     CLAIMS.parent.mkdir(exist_ok=True)
     with open(CLAIMS, "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -181,7 +260,147 @@ def cmd_claim(args, op):
             sys.exit(f"tasks: entry is {e.status}")
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         f.write(f"{ts} {agent} {op} {e.ref}\n")
-    print(f"{op} {e.ref}")
+        f.flush()
+        commit([CLAIMS], f"chore(tasks): {op} {e.ref}", agent)
+
+
+def cmd_status(args):
+    agent = agent_name(args)
+    require_repo()
+    entries, _ = load()
+    e = must_resolve(args.ref, entries)
+    if e.closed():
+        sys.exit(f"tasks: entry is already {e.status}")
+    if args.cmd == "block":
+        blockers = [must_resolve(r, entries) for r in args.blockers]
+        if e in blockers:
+            sys.exit("tasks: an entry cannot block itself")
+        status, kind = "blocked-by " + "; ".join(b.ref for b in blockers), "block"
+    else:
+        status = ("done " if args.cmd == "done" else "dropped ") + " ".join(args.why)
+        kind = args.cmd
+    path = ROOT / e.topic / "TODO.md"
+    before = path.stat()
+    fresh = next((x for x in parse(path)[0] if x.date == e.date and x.title == e.title), None)
+    if fresh is None or fresh.status_line is None:
+        sys.exit(f"tasks: {e.ref} has no `Status:` line; see `tasks check`")
+    lines = path.read_text().splitlines(keepends=True)
+    lines[fresh.status_line - 1] = f"Status: {status}\n"
+    replace_checked(path, "".join(lines), before)
+    commit([path], f"chore(tasks): {kind} {e.ref}", agent)
+
+
+def cmd_note(args):
+    agent = agent_name(args)
+    require_repo()
+    title = args.title.strip()
+    if not NAME.match(args.topic) or not title or "\n" in title:
+        sys.exit("tasks: give a topic name and a one-line title")
+    m = STATUS.match(f"Status: {args.status}")
+    if not m:
+        sys.exit(f"tasks: not a status: {args.status!r}")
+    if m[1] == "blocked-by":
+        entries, _ = load()
+        for r in m[2].split(";"):
+            must_resolve(r, entries)
+    path = ROOT / args.topic / "TODO.md"
+    if not path.exists():
+        sys.exit(f"tasks: no {path}")
+    before = path.stat()
+    text = path.read_text()
+    if "---" not in (line.rstrip() for line in text.splitlines()):
+        sys.exit(f"tasks: {path} has no `---` line before its log")
+    date = datetime.date.today().isoformat()
+    if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
+        sys.exit(f"tasks: {args.topic}/{date}: {title} exists")
+    body = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    entry = f"## {date}: {title}\n\nStatus: {args.status}\n" + (f"\n{body}\n" if body else "")
+    replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
+    commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
+
+
+def cmd_commit(args):
+    agent = agent_name(args)
+    require_repo()
+    commit(args.paths, args.m, agent)
+
+
+# --- events ------------------------------------------------------------------------------------
+
+
+def head():
+    return git("rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).stdout.strip() or None
+
+
+def events(since, until):
+    """Commits in since..until, oldest first; since=None means all of history."""
+    if until is None or since == until:
+        return []
+    fmt = "%x1e%H%x1f%at%x1f%an%x1f%s%x1f%(trailers:key=Agent,valueonly,separator=%x2C)%x1f"
+    rng = f"{since}..{until}" if since else until
+    out = git("-c", "core.quotePath=false", "log", "--reverse", "--name-only", f"--format={fmt}", rng).stdout
+    evs = []
+    for rec in out.split("\x1e")[1:]:
+        sha, at, author, subject, agent, files = rec.split("\x1f")
+        m = EVENT.match(subject)
+        t = datetime.datetime.fromtimestamp(int(at), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        evs.append(
+            {
+                "time": t,
+                "agent": agent.strip() or author,
+                "kind": m[1] if m else "commit",
+                "ref": m[2] if m else subject,
+                "files": [f for f in files.splitlines() if f],
+                "sha": sha,
+            }
+        )
+    return evs
+
+
+def cursor_path(name):
+    if not NAME.match(name):
+        sys.exit(f"tasks: not a cursor name: {name!r}")
+    state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    return Path(state_home) / "atc" / name
+
+
+def show(evs, as_json):
+    for ev in evs:
+        if as_json:
+            print(json.dumps(ev))
+        else:
+            files = f"  [{', '.join(ev['files'])}]" if ev["kind"] == "commit" else ""
+            print(f"{ev['time']}  {ev['agent']}  {ev['kind']}  {ev['ref']}{files}")
+    sys.stdout.flush()
+
+
+def cmd_log(args):
+    require_repo()
+    cur = cursor_path(args.cursor) if args.cursor else None
+    since = cur.read_text().strip() if cur and cur.exists() else None
+    if since and git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode:
+        print(f"tasks: cursor {args.cursor} names an unknown commit; showing all", file=sys.stderr)
+        since = None
+    if cur is None and (args.wait or args.follow):
+        since = head()
+    blocking = args.wait or args.follow
+    try:
+        while True:
+            top = head()
+            evs = events(since, top) if top != since else []
+            show(evs, args.json)
+            if evs:
+                since = top
+                if cur:
+                    cur.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cur.with_name(f".{cur.name}.{os.getpid()}")
+                    tmp.write_text(since + "\n")
+                    os.replace(tmp, cur)
+            if not blocking or (evs and not args.follow):
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 def cmd_check(_):
@@ -217,18 +436,42 @@ def main():
     r = sub.add_parser("ready")
     r.add_argument("-p", type=int, default=1, help="lowest priority to show (default 1)")
     r.add_argument("--all", action="store_true", help="also show claimed, blocked, closed and unmatched items")
-    for op in ("claim", "release"):
-        c = sub.add_parser(op)
-        c.add_argument("ref")
-        c.add_argument("--as", dest="as_")
     sub.add_parser("check")
+
+    def writer(name, *pos):
+        c = sub.add_parser(name)
+        for a, kw in pos:
+            c.add_argument(a, **kw)
+        c.add_argument("--as", dest="as_")
+        return c
+
+    for op in ("claim", "release"):
+        writer(op, ("ref", {}))
+    for op in ("done", "drop"):
+        writer(op, ("ref", {}), ("why", {"nargs": "+"}))
+    writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
+    writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
+    writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"})).add_argument("-m", required=True)
+    lg = sub.add_parser("log")
+    lg.add_argument("--cursor", help="remember the last event seen under this name")
+    lg.add_argument("--wait", action="store_true", help="block until there is a new event, print, exit")
+    lg.add_argument("--follow", action="store_true", help="like --wait, but keep going")
+    lg.add_argument("--json", action="store_true", help="one JSON object per event")
     args = ap.parse_args()
     if args.cmd == "ready":
         cmd_ready(args)
     elif args.cmd == "check":
         cmd_check(args)
-    else:
+    elif args.cmd in ("claim", "release"):
         cmd_claim(args, args.cmd)
+    elif args.cmd in ("done", "drop", "block"):
+        cmd_status(args)
+    elif args.cmd == "note":
+        cmd_note(args)
+    elif args.cmd == "commit":
+        cmd_commit(args)
+    else:
+        cmd_log(args)
 
 
 if __name__ == "__main__":
