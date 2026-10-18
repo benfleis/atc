@@ -146,8 +146,8 @@ def main():
         run("commit", "reviews/2026-10-17/A1", "-m", "docs: " + "a very long subject " * 8, "--as", "A1")
         lines = run("log", "--brief").splitlines()
         assert all(len(line) <= 100 for line in lines), lines
-        assert lines[-1].endswith("…") and lines[-1][12:24].strip() == "A1", lines[-1]
-        assert (lines[0][12:24].strip(), lines[0][25:32].strip()) == ("me", "commit"), lines[0]
+        assert lines[-1].endswith("…") and lines[-1][17:29].strip() == "A1", lines[-1]
+        assert (lines[0][17:29].strip(), lines[0][30:37].strip()) == ("me", "commit"), lines[0]
         assert events()[0]["agent"] == "me"
         assert run("log", "--oneline") == run("log", "--brief")
 

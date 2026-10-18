@@ -150,15 +150,14 @@ first:
 `--json` prints one object per line with the keys `time`, `agent`, `kind`, `ref`, `files` (a
 list, for every kind) and `sha`.
 
-`--brief` (or `--oneline`) is for a small terminal: one line per event, at most 80 columns
-(`BRIEF_WIDTH` in the tool), no file list. Time (local, `HH:MM` today, else `MM-DD HH:MM`),
-agent and kind are fixed-width columns; the ref or subject fills the rest and ends in `…` when
-cut:
+`--brief` (or `--oneline`) is for a small terminal: one line per event, at most 100 columns
+(`BRIEF_WIDTH` in the tool), no file list. Time (local, `YYYY-MM-DD HH:MM`), agent and kind
+are fixed-width columns; the ref or subject fills the rest and ends in `…` when cut:
 
 ```
-12:31       me           commit  docs(atc): queue spawn, reap and respawn tools…
-12:40       LOGIN-FIX    claim   web/2026-10-12: Login fails behind the proxy
-10-16 09:05 CI-REVIEW    done    web/2026-10-15: Move CI to the new runner
+2026-10-17 12:31 me           commit  docs(atc): queue spawn, reap and respawn tools for the atc re…
+2026-10-17 12:40 LOGIN-FIX    claim   web/2026-10-12: Login fails behind the proxy
+2026-10-16 09:05 CI-REVIEW    done    web/2026-10-15: Move CI to the new runner
 ```
 
 A **cursor** remembers the last event a consumer saw: `--cursor NAME` keeps the last-seen commit in

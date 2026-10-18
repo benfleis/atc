@@ -369,9 +369,9 @@ def cursor_path(name):
 def brief(ev):
     """One line of at most BRIEF_WIDTH columns: local time, agent, kind, then the cut subject."""
     t = datetime.datetime.strptime(ev["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).astimezone()
-    when = t.strftime("%H:%M" if t.date() == datetime.date.today() else "%m-%d %H:%M")
+    when = t.strftime("%Y-%m-%d %H:%M")
     agent = ev["agent"] if len(ev["agent"]) <= 12 else ev["agent"][:11] + "…"
-    line = f"{when:<11} {agent:<12} {ev['kind']:<7} {ev['ref']}"
+    line = f"{when} {agent:<12} {ev['kind']:<7} {ev['ref']}"
     return line if len(line) <= BRIEF_WIDTH else line[: BRIEF_WIDTH - 1] + "…"
 
 
