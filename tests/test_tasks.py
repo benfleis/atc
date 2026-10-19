@@ -105,6 +105,13 @@ def main():
         assert "Status: blocked-by ops/2026-10-14: New runner pool\n" in (root / "web/TODO.md").read_text()
         run("done", "web/2026-10-12: Login", "fixed", "in", "abc123", "--as", "A1")
         assert "Status: done fixed in abc123\n" in (root / "web/TODO.md").read_text()
+        assert (
+            (root / "atc/claims.log")
+            .read_text()
+            .splitlines()[-1]
+            .endswith(" A1 release web/2026-10-12: Login fails behind the proxy")
+        )
+        assert git("status", "--porcelain") == "", "done left the claims log uncommitted"
         run("done", "web/2026-10-12: Login", "again", "--as", "A1", ok=False)
         assert run("ready") == "", run("ready")
 
@@ -134,12 +141,24 @@ def main():
         )
         time.sleep(1)
         assert waiter.poll() is None, "log --wait returned with no new event"
-        run("release", "web/2026-10-12: Login", "--as", "A1")
+        run("note", "ops", "Wake up", "--as", "A1")
         out, _ = waiter.communicate(timeout=15)
         assert waiter.returncode == 0
         lines = out.splitlines()
-        assert len(lines) == 1 and "  A1  release  web/2026-10-12: Login fails" in lines[0], out
+        assert len(lines) == 1 and f"  A1  note  ops/{today}: Wake up" in lines[0], out
         assert run("log", "--cursor", "atc") == ""
+
+        # --now: skip the backlog, and move the cursor past it
+        assert run("log", "--now") == ""
+        assert run("log", "--now", "--cursor", "fresh") == ""
+        assert run("log", "--cursor", "fresh") == ""
+
+        # create: a new topic takes notes; an existing one is refused
+        run("create", "ops", "--as", "A1", ok=False)
+        run("note", "infra", "First", "--as", "A1", ok=False)
+        run("create", "infra", "--as", "A1")
+        run("note", "infra", "First", "--as", "A1")
+        assert [e["kind"] for e in events("--cursor", "fresh")] == ["create", "note"]
 
         # brief: fits the width; an untrailed commit is the human
         (review / "notes.md").write_text("more\n")

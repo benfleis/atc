@@ -9,10 +9,11 @@
   tasks drop REF WHY --as NAME         set `Status: dropped WHY`
   tasks block REF REF2... --as NAME    set `Status: blocked-by REF2; ...`
   tasks note TOPIC TITLE --as NAME     append a log entry to TOPIC/TODO.md; body from stdin
+  tasks create TOPIC --as NAME         start TOPIC/TODO.md
   tasks commit PATH... -m MSG --as NAME
                                        commit these paths only, with an `Agent: NAME` trailer
-  tasks log [--cursor NAME] [--wait | --follow] [--json | --brief]
-                                       events (commits) since the cursor
+  tasks log [--cursor NAME] [--now] [--wait | --follow] [--json | --brief]
+                                       events (commits) since the cursor, or from now on
 
 Every command that writes also commits what it wrote. REF is `<topic>/<date>: <title>`, as in
 the entry heading; a unique prefix of the title is enough.
@@ -42,7 +43,7 @@ PRIO_ITEM = re.compile(r"^- (\d{4}-\d{2}(?:-\d{2})?|undated) (.+?)(?: -- |$)")
 STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
 REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
 NAME = re.compile(r"^[\w.-]+$")
-EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note) (.+)$")
+EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|create) (.+)$")
 
 
 class Entry:
@@ -245,6 +246,10 @@ def replace_checked(path, text, before):
 # --- commands that write -----------------------------------------------------------------------
 
 
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def cmd_claim(args, op):
     agent = agent_name(args)
     require_repo()
@@ -260,8 +265,7 @@ def cmd_claim(args, op):
             sys.exit(f"tasks: {agent} does not hold {e.ref}")
         if op == "claim" and e.closed():
             sys.exit(f"tasks: entry is {e.status}")
-        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        f.write(f"{ts} {agent} {op} {e.ref}\n")
+        f.write(f"{now_utc()} {agent} {op} {e.ref}\n")
         f.flush()
         commit([CLAIMS], f"chore(tasks): {op} {e.ref}", agent)
 
@@ -289,7 +293,15 @@ def cmd_status(args):
     lines = path.read_text().splitlines(keepends=True)
     lines[fresh.status_line - 1] = f"Status: {status}\n"
     replace_checked(path, "".join(lines), before)
-    commit([path], f"chore(tasks): {kind} {e.ref}", agent)
+    if kind == "block" or e.ref not in read_claims():
+        commit([path], f"chore(tasks): {kind} {e.ref}", agent)
+        return
+    # A closed entry keeps no holder; the release goes into the same commit.
+    with open(CLAIMS, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(f"{now_utc()} {agent} release {e.ref}\n")
+        f.flush()
+        commit([path, CLAIMS], f"chore(tasks): {kind} {e.ref}", agent)
 
 
 def cmd_note(args):
@@ -307,7 +319,7 @@ def cmd_note(args):
             must_resolve(r, entries)
     path = ROOT / args.topic / "TODO.md"
     if not path.exists():
-        sys.exit(f"tasks: no {path}")
+        sys.exit(f"tasks: no {path}; start it with `tasks create {args.topic}`")
     before = path.stat()
     text = path.read_text()
     if "---" not in (line.rstrip() for line in text.splitlines()):
@@ -319,6 +331,19 @@ def cmd_note(args):
     entry = f"## {date}: {title}\n\nStatus: {args.status}\n" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
     commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
+
+
+def cmd_create(args):
+    agent = agent_name(args)
+    require_repo()
+    if not NAME.match(args.topic):
+        sys.exit(f"tasks: not a topic name: {args.topic!r}")
+    path = ROOT / args.topic / "TODO.md"
+    if path.exists():
+        sys.exit(f"tasks: {path} exists")
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"# {args.topic} TODO\n\n---\n\n## Log\n")
+    commit([path], f"chore(tasks): create {args.topic}", agent)
 
 
 def cmd_commit(args):
@@ -387,6 +412,13 @@ def show(evs, args):
     sys.stdout.flush()
 
 
+def save_cursor(cur, sha):
+    cur.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cur.with_name(f".{cur.name}.{os.getpid()}")
+    tmp.write_text(sha + "\n")
+    os.replace(tmp, cur)
+
+
 def cmd_log(args):
     require_repo()
     cur = cursor_path(args.cursor) if args.cursor else None
@@ -394,8 +426,10 @@ def cmd_log(args):
     if since and git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode:
         print(f"tasks: cursor {args.cursor} names an unknown commit; showing all", file=sys.stderr)
         since = None
-    if cur is None and (args.wait or args.follow):
+    if args.now or (cur is None and (args.wait or args.follow)):
         since = head()
+        if cur and since:
+            save_cursor(cur, since)
     blocking = args.wait or args.follow
     try:
         while True:
@@ -405,10 +439,7 @@ def cmd_log(args):
             if evs:
                 since = top
                 if cur:
-                    cur.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = cur.with_name(f".{cur.name}.{os.getpid()}")
-                    tmp.write_text(since + "\n")
-                    os.replace(tmp, cur)
+                    save_cursor(cur, since)
             if not blocking or (evs and not args.follow):
                 return
             time.sleep(POLL_SECONDS)
@@ -464,9 +495,11 @@ def main():
         writer(op, ("ref", {}), ("why", {"nargs": "+"}))
     writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
     writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
+    writer("create", ("topic", {}))
     writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"})).add_argument("-m", required=True)
     lg = sub.add_parser("log")
     lg.add_argument("--cursor", help="remember the last event seen under this name")
+    lg.add_argument("--now", action="store_true", help="skip what came before; with --cursor, move it to now")
     lg.add_argument("--wait", action="store_true", help="block until there is a new event, print, exit")
     lg.add_argument("--follow", action="store_true", help="like --wait, but keep going")
     form = lg.add_mutually_exclusive_group()
@@ -483,6 +516,8 @@ def main():
         cmd_status(args)
     elif args.cmd == "note":
         cmd_note(args)
+    elif args.cmd == "create":
+        cmd_create(args)
     elif args.cmd == "commit":
         cmd_commit(args)
     else:

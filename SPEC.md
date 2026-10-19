@@ -123,12 +123,13 @@ absolute or relative to `$TASKS_DIR`.
 | `tasks drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
 | `tasks block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
 | `tasks note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
+| `tasks create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
 | `tasks commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
-| `tasks log [--cursor NAME] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
+| `tasks log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
 
 `done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
-and refuse if it changed while they edited it; run them again. They do not release a claim:
-`ready` skips closed entries anyway.
+and refuse if it changed while they edited it; run them again. `done` and `drop` also release a
+claim on the entry, whoever holds it, in the same commit.
 
 ## Events
 
@@ -142,8 +143,9 @@ first:
 - `time`: commit time, UTC, `YYYY-MM-DDTHH:MM:SSZ`.
 - `agent`: the `Agent:` trailer; `me` (the human) if there is none. The git author is not used:
   all commits on a box often share one.
-- `kind`: `claim`, `release`, `done`, `drop`, `block` or `note` for commits made by those
-  commands (subject `chore(tasks): <kind> <ref>`); `commit` for anything else.
+- `kind`: `claim`, `release`, `done`, `drop`, `block`, `note` or `create` for commits made by
+  those commands (subject `chore(tasks): <kind> <ref>`, or `<topic>` for `create`); `commit` for
+  anything else.
 - `ref-or-subject`: the ref for the kinds above, the subject line for `commit`.
 - `[<files>]`: the changed files, shown for `commit` only.
 
@@ -163,6 +165,9 @@ are fixed-width columns; the ref or subject fills the rest and ends in `…` whe
 A **cursor** remembers the last event a consumer saw: `--cursor NAME` keeps the last-seen commit in
 `$XDG_STATE_HOME/atc/NAME` (default `~/.local/state/atc/NAME`). Without a cursor file, `log`
 shows all of history; each run then moves the cursor to the newest event it printed.
+
+- `--now` skips the events so far, like `journalctl -b` skips earlier boots: only commits after
+  the current one count. With `--cursor`, it moves the cursor to the current commit.
 
 - `--wait` blocks until there is at least one event after the cursor, prints the events, moves
   the cursor, and exits. Without `--cursor` it waits for commits after the current one. It

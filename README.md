@@ -50,8 +50,9 @@ this code.
 | `tasks drop REF WHY --as NAME` | `Status: dropped WHY` |
 | `tasks block REF REF2... --as NAME` | `Status: blocked-by REF2; ...` |
 | `tasks note TOPIC TITLE --as NAME` | a new dated log entry; body from stdin |
+| `tasks create TOPIC --as NAME` | a new topic dir with an empty `TODO.md` |
 | `tasks commit PATH... -m MSG --as NAME` | commit these paths only, with an `Agent:` trailer |
-| `tasks log [--cursor NAME] [--wait \| --follow] [--json \| --brief]` | commits as events since the cursor |
+| `tasks log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | commits as events since the cursor, or from now on |
 
 Every command that writes also commits. For example:
 

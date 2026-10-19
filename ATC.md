@@ -40,7 +40,8 @@ An agent session is turn-based, so ATC waits with a command that exits on news:
 3. Act: relay to the user (with a pointer), prompt or spawn an agent, change claims.
 4. Start step 1 again.
 
-The cursor keeps the place across turns and restarts, so no event is seen twice or missed.
+The cursor keeps the place across turns and restarts, so no event is seen twice or missed. On the
+very first run, add `--now`: without it, a new cursor starts at the beginning of history.
 
 ## Naming
 
