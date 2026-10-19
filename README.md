@@ -68,16 +68,17 @@ See [SPEC.md](SPEC.md) for the rest.
 ## Development
 
 Pre-commit hooks run ruff (lint and format), gitleaks (secrets) and basic file checks. Install
-pre-commit as a uv tool, then the git hook:
+the git hook with a pre-commit that has a lasting Python: one from a shared, read-only toolchain
+dir if the box has it, else a uv tool install:
 
 ```sh
-uv tool install pre-commit
+command -v pre-commit || uv tool install pre-commit
 pre-commit install
 ```
 
-The hook then runs on each commit. A tool install keeps its own Python, so the hook does not break
-when the uv cache is cleaned, as it can when pre-commit came from `uvx`. To run all hooks by
-hand, without an install:
+The hook records the Python of the pre-commit that installed it. A pre-commit from `uvx` lives in
+the uv cache, so the hook would break when the cache is cleaned. To run all hooks by hand,
+without an install:
 
 ```sh
 uvx pre-commit run --all-files

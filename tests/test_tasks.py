@@ -43,6 +43,9 @@ Status: open
 
 
 def main():
+    # Local noon, in a zone the test and tool share, so a run never crosses midnight.
+    os.environ["TZ"] = f"Etc/GMT{time.gmtime().tm_hour - 12:+d}"
+    time.tzset()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "tasks"
         env = {
