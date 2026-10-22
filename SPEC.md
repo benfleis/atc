@@ -15,6 +15,11 @@ $TASKS_DIR/                 a git work tree; default /opt/workspace/state/tasks
 
 A topic is the name of its directory: `[A-Za-z0-9_.-]+`. Only `*/TODO.md` one level down is read.
 
+The tree holds text: notes, reports, small patches and repro scripts. Generated or downloaded
+artifacts (build output, site bundles, fixtures, anything beyond a few MB) live outside it, in a
+scratch area the report points to; a `.gitignore` is not a substitute, the files still sit in
+every checkout.
+
 ## TODO.md
 
 A TODO file has two parts, split by a line that is exactly `---`:

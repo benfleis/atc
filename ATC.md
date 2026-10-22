@@ -22,6 +22,10 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   `state/tasks`, e.g. `reviews/YYYY-MM-DD/<name>/`, and commit it by path with `tasks commit`
   (rules: [SPEC.md](SPEC.md#commits)). That tree is visible from host and sandbox; screen reads
   of a pane are lossy.
+- **Text in the task tree, artifacts elsewhere.** Downloads, build output, site bundles and other
+  generated trees go to the scratch area (here `src/scratchpad/<topic>/`), with a pointer from
+  the report. This applies to the prompts ATC writes as much as to agents: name the scratch path
+  when a task will download or generate something large.
 - **Work items go through `tasks`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 
