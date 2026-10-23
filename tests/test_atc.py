@@ -133,12 +133,29 @@ def main():
         assert git("status", "--porcelain") == "?? stray.md\n", git("status", "--porcelain")
         ev = events()[-1]
         assert ev["kind"] == "commit" and ev["files"] == ["reviews/2026-10-17/A1/report.md"], ev
+        # a symlink named last is committed as the link, not followed to its target
+        (root / "reviews" / "today").symlink_to("2026-10-17")
+        run("commit", "reviews/today", "-m", "docs(reviews): today", "--as", "A1")
+        assert events()[-1]["files"] == ["reviews/today"], events()[-1]
+        assert git("ls-files", "-s", "--", "reviews/today").startswith("120000 ")
+        assert (
+            run("commit", "reviews/today", "-m", "docs: again", "--as", "A1", ok=False)
+            == "atc: nothing to commit in reviews/today\n"
+        )
+        (review / "report.md").write_text("# Report\n\nmore\n")
+        assert "nothing to commit in reviews/today" in run(
+            "commit", "reviews/2026-10-17/A1", "reviews/today", "-m", "docs: mixed", "--as", "A1", ok=False
+        )
+        run("commit", "reviews/2026-10-17/A1", "-m", "docs(reviews): A1 report, more", "--as", "A1")
+        (root / "reviews" / "today").unlink()
+        run("commit", "reviews/today", "-m", "docs(reviews): drop today", "--as", "A1")
+        assert git("ls-files", "--", "reviews/today") == ""
 
         kinds = [e["kind"] for e in events()]
-        assert kinds == ["commit", "claim", "note", "block", "done", "commit"], kinds
+        assert kinds == ["commit", "claim", "note", "block", "done", "commit", "commit", "commit", "commit"], kinds
 
         # cursor: everything once, then nothing; it lives under ATC_STATE_DIR
-        assert len(run("log", "--cursor", "atc").splitlines()) == 6
+        assert len(run("log", "--cursor", "atc").splitlines()) == 9
         assert run("log", "--cursor", "atc") == ""
         cursor = Path(tmp) / "atc-state" / "cursors" / "atc"
         assert cursor.read_text().strip() == git("rev-parse", "HEAD").strip()

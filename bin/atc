@@ -256,7 +256,9 @@ def require_repo():
 def repo_path(p):
     """A path is absolute or relative to ROOT, and must name something inside ROOT, not ROOT itself."""
     root = ROOT.resolve()
-    full = (root / p).resolve()
+    full = root / p
+    # Resolve the parent only: a symlink named last is the thing to commit, not what it points to.
+    full = full.resolve() if full.name in ("", ".", "..") else full.parent.resolve() / full.name
     if p.startswith("-") or full == root or root not in full.parents:
         sys.exit(f"atc: refusing {p!r}: name files or dirs inside {ROOT}, not the whole tree")
     return str(full.relative_to(root))
@@ -265,13 +267,16 @@ def repo_path(p):
 def commit(paths, msg, agent):
     """Commit only these paths, so other agents' half-written files stay out of the commit."""
     rel = [repo_path(str(p)) for p in paths]
-    # `add` cannot name a path that is gone (a moved topic); `commit -- path` records the removal.
-    if present := [r for r in rel if (ROOT / r).exists()]:
-        git("--literal-pathspecs", "add", "--", *present)
+    for r in rel:
+        # `add` refuses a path that is gone from both the index and the tree (a `git mv`ed topic);
+        # its removal is staged already.
+        if os.path.lexists(ROOT / r) or git("--literal-pathspecs", "ls-files", "--", r).stdout:
+            git("--literal-pathspecs", "add", "--", r)
+        if git("--literal-pathspecs", "diff", "--cached", "--quiet", "--", r, check=False).returncode == 0:
+            sys.exit(f"atc: nothing to commit in {r}")
     p = git("--literal-pathspecs", "commit", "-q", "-m", msg, "--trailer", f"Agent: {agent}", "--", *rel, check=False)
     if p.returncode:
-        out = (p.stdout + p.stderr).strip()
-        sys.exit(f"atc: nothing to commit in {' '.join(rel)}" if "nothing" in out else f"atc: commit failed:\n{out}")
+        sys.exit(f"atc: commit failed:\n{(p.stdout + p.stderr).strip()}")
     print(f"{git('rev-parse', '--short', 'HEAD').stdout.strip()} {msg.splitlines()[0]}")
 
 
