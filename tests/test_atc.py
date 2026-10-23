@@ -62,15 +62,17 @@ def main():
         }
         env.pop("TASKS_AGENT", None)
 
-        def run(*args, stdin="", ok=True, exe=ATC):
+        def run(*args, stdin="", ok=True, exe=ATC, extra=None):
             """stdout of a run that must succeed; stderr of one that must fail."""
-            p = subprocess.run([exe, *args], check=False, env=env, input=stdin, capture_output=True, text=True)
+            p = subprocess.run(
+                [exe, *args], check=False, env={**env, **(extra or {})}, input=stdin, capture_output=True, text=True
+            )
             assert (p.returncode == 0) == ok, f"atc {' '.join(args)}: rc={p.returncode}\n{p.stdout}{p.stderr}"
             return p.stdout if ok else p.stderr
 
-        def git(*args):
+        def git(*args, extra=None):
             return subprocess.run(
-                ["git", "-C", root, *args], env=env, check=True, capture_output=True, text=True
+                ["git", "-C", root, *args], env={**env, **(extra or {})}, check=True, capture_output=True, text=True
             ).stdout
 
         def events(*args):
@@ -190,6 +192,145 @@ def main():
         assert run("ready", "--all", exe=TASKS) == run("ready", "--all")
         assert run("log", "--brief", exe=TASKS) == run("log", "--brief")
         assert run("done", "web/2026-10-12: Login", "x", "--as", "A1", ok=False, exe=TASKS).startswith("atc: ")
+
+        # ---- attention and topic order ----
+        att = Path(tmp) / "atc-state" / "attention.json"
+
+        def records():
+            return json.loads(att.read_text())["topics"]
+
+        def topics(**extra):
+            return [json.loads(line) for line in run("topics", "--json", extra=extra).splitlines()]
+
+        def bands(**extra):
+            return {r["topic"]: r["band"] for r in topics(**extra)}
+
+        def dated(ts, **more):
+            return {"ATC_NOW": ts, "GIT_AUTHOR_DATE": ts, "GIT_COMMITTER_DATE": ts, **more}
+
+        # pin: calendar days in ATC_TZ. 23:50 in Amsterdam (CEST); 1d ends in ten minutes
+        tz = {"ATC_TZ": "Europe/Amsterdam", "ATC_NOW": "2026-10-23T21:50:00Z"}
+        run("pin", "web", extra=tz)
+        assert records()["web"] == {
+            "set": "pin",
+            "until": "2026-10-23T22:00:00Z",
+            "at": "2026-10-23T21:50:00Z",
+            "by": "me",
+        }
+        run("pin", "web", "3d", "--as", "ATC", extra=tz)  # the 25th ends in CET: the clocks went back
+        assert (records()["web"]["until"], records()["web"]["by"]) == ("2026-10-25T23:00:00Z", "ATC")
+        run("pin", "web", "7d", extra=tz)
+        assert records()["web"]["until"] == "2026-10-29T23:00:00Z"
+        run("pin", "web", "2d", ok=False, extra=tz)
+        run("pin", "nosuch", ok=False, extra=tz)
+        run("pin", "web", extra={**tz, "ATC_TZ": "Mars/Olympus"}, ok=False)
+        top = topics(**tz)[0]
+        assert (top["topic"], top["band"], top["until"]) == ("web", "pinned", "2026-10-29T23:00:00Z"), top
+        after = {**tz, "ATC_NOW": "2026-10-30T00:00:00Z"}
+        assert bands(**after)["web"] == "normal", "an expired pin reads as absent"
+        assert json.loads(run("attention", "--json", extra=after))["topics"] == {}
+        run("unpin", "web", extra=tz)
+        assert run("unpin", "web", ok=False, extra=tz).startswith("atc: web is not pinned")
+
+        # mute: wall clock; hide: no end; bands order the list
+        run("mute", "ops", "8h", extra=tz)
+        assert (records()["ops"]["set"], records()["ops"]["until"]) == ("mute", "2026-10-24T05:50:00Z")
+        run("mute", "ops", ok=False, extra=tz)
+        run("mute", "ops", "2h", ok=False, extra=tz)
+        run("hide", "infra", extra=tz)
+        assert records()["infra"]["until"] is None
+        assert bands(**tz) == {"web": "normal", "ops": "muted", "infra": "hidden"}
+        assert [r["topic"] for r in topics(**tz)] == ["web", "ops", "infra"]
+        assert run("attention", extra=tz).splitlines()[0].split()[:2] == ["infra", "hide"]
+        later = {**tz, "ATC_NOW": "2026-10-24T06:00:00Z"}
+        assert bands(**later)["ops"] == "normal", "the mute ran out"
+        run("pin", "web", extra=later)
+        assert set(records()) == {"web", "infra"}, "an expired record is dropped on the next write"
+        run("unpin", "web", extra=later)
+        run("unmute", "web", ok=False, extra=later)
+
+        # wake-up: only an open question first committed after the mute was set
+        infra = root / "infra" / "TODO.md"
+        at = records()["infra"]["at"]
+
+        def question(title, when, kind="Kind: question\n"):
+            with infra.open("a") as f:
+                f.write(f"\n## 2026-10-23: {title}\n\nStatus: open\n{kind}\nA or B?\n")
+            git("commit", "-q", "-m", f"docs(infra): {title}", "--", "infra/TODO.md", extra=dated(when))
+
+        question("Earlier question", "2026-10-23T20:00:00Z")  # before `at`
+        assert bands(**later)["infra"] == "hidden"
+        question("Just a note", "2026-10-24T01:00:00Z", kind="")  # after, but not a question
+        infra.write_text("**P0**\n- 2026-10-23 Just a note\n\n" + infra.read_text())
+        git("commit", "-q", "-m", "docs(infra): P0", "--", "infra/TODO.md", extra=dated("2026-10-24T01:10:00Z"))
+        assert bands(**later)["infra"] == "hidden"
+        question("Later question", "2026-10-24T02:00:00Z")
+        row = next(r for r in topics(**later) if r["topic"] == "infra")
+        assert (row["band"], row["until"], row["woken"]) == (
+            "normal",
+            None,
+            {"by": "question", "why": "infra/2026-10-23: Later question"},
+        ), row
+        assert at == records()["infra"]["at"], "the mute record stays; the wake-up is derived"
+        run("done", "infra/2026-10-23: Later question", "B", "--as", "A1", extra=dated("2026-10-24T02:30:00Z"))
+        assert bands(**later)["infra"] == "hidden", "a closed question wakes nothing"
+        run("hide", "infra", extra={**later, "ATC_NOW": "2026-10-24T03:00:00Z"})  # a new mute, after both questions
+        question("Third question", "2026-10-24T04:00:00Z")
+        assert bands(**{**later, "ATC_NOW": "2026-10-24T05:00:00Z"})["infra"] == "normal"
+
+        # unmute --why: the reason shows for a day
+        t5 = {**later, "ATC_NOW": "2026-10-24T05:00:00Z"}
+        run("unmute", "infra", "--why", "PR needs you", "--as", "ATC", extra=t5)
+        assert "infra" not in records()
+        row = next(r for r in topics(**t5) if r["topic"] == "infra")
+        assert (row["band"], row["woken"]) == ("normal", {"by": "ATC", "why": "PR needs you"}), row
+        assert run("attention", extra=t5).startswith(
+            "infra            woken by ATC at 2026-10-24T05:00:00Z: PR needs you"
+        )
+        row = next(r for r in topics(**{**t5, "ATC_NOW": "2026-10-25T05:00:00Z"}) if r["topic"] == "infra")
+        assert row["woken"] is None
+        assert run("unmute", "infra", ok=False, extra=t5).startswith("atc: infra is not muted")
+        run("done", "infra/2026-10-23: Third question", "A", "--as", "A1")
+        run("done", "infra/2026-10-23: Earlier question", "A", "--as", "A1")
+
+        # order: by frecency score, ties by name. Far enough ahead, every event is out of the window.
+        far = "2026-12-01T12:00:00Z"
+        assert [(r["topic"], r["score"]) for r in topics(ATC_NOW=far)] == [("infra", 0), ("ops", 0), ("web", 0)]
+        (root / "ops" / "TODO.md").open("a").write("\nowner edit\n")
+        git("commit", "-q", "-m", "docs(ops): owner", "--", "ops/TODO.md", extra=dated(far))  # me, now: 3
+        (root / "web" / "TODO.md").open("a").write("\nowner edit\n")
+        git("commit", "-q", "-m", "docs(web): owner", "--", "web/TODO.md", extra=dated("2026-11-28T12:00:00Z"))  # 3/2
+        run("note", "infra", "Agent note", "--as", "A1", extra=dated(far))  # agent tool event: 1
+        (review / "late.md").write_text("x\n")
+        run("commit", "reviews/2026-10-17/A1", "-m", "docs: no topic", "--as", "A1", extra=dated(far))  # no topic
+        assert [(r["topic"], r["score"]) for r in topics(ATC_NOW=far)] == [("ops", 3.0), ("web", 1.5), ("infra", 1.0)]
+        assert run("topics", extra={"ATC_NOW": far}).splitlines()[0].split()[:3] == ["normal", "3.00", "ops"]
+
+        # --follow prints the whole list again after a commit and after an attention write
+        out_path = Path(tmp) / "follow.out"
+        with out_path.open("w") as out:
+            follower = subprocess.Popen([ATC, "topics", "--follow", "--json"], env={**env, "ATC_NOW": far}, stdout=out)
+            time.sleep(1.5)
+            run("note", "web", "Follow me", "--as", "A1", extra=dated(far))
+            time.sleep(3)
+            run("pin", "infra", extra={"ATC_NOW": far})
+            time.sleep(3)
+            follower.terminate()
+            follower.wait(timeout=5)
+        batches = [b.splitlines() for b in out_path.read_text().strip().split("\n\n")]
+        assert len(batches) == 3 and all(len(b) == 3 for b in batches), batches
+        assert [json.loads(b[0])["topic"] for b in batches] == ["ops", "ops", "infra"]
+        assert [json.loads(line)["score"] for line in batches[1]] == [3.0, 2.5, 1.0], batches[1]
+        run("unpin", "infra", extra={"ATC_NOW": far})
+
+        # parallel writers keep each other's records
+        for i in range(6):
+            run("create", f"t{i}", "--as", "A1")
+        writers = [subprocess.Popen([ATC, "pin", f"t{i}"], env=env, stdout=subprocess.DEVNULL) for i in range(6)]
+        assert [w.wait(timeout=30) for w in writers] == [0] * 6
+        assert set(records()) == {f"t{i}" for i in range(6)}, records()
+
+        run("check")
     print("ok")
 
 

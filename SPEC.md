@@ -13,6 +13,7 @@ $TASKS_DIR/                 a git work tree; default /opt/workspace/state/tasks
   reviews/<date>/<name>/    agent output, by date and agent (a convention; atc does not read it)
 $ATC_STATE_DIR/             not in git; default /opt/workspace/state/atc
   cursors/<name>            `atc log --cursor` positions, one per consumer
+  attention.json            pins, mutes and hides (see Attention)
 ```
 
 A topic is the name of its directory: `[A-Za-z0-9_.-]+`. Only `*/TODO.md` one level down is read.
@@ -54,6 +55,10 @@ Status: <status>
 
 - `<date>` is `YYYY-MM-DD`, `YYYY-MM`, or `undated`. Use the date of the finding.
 - The first non-empty line after the heading must be the `Status:` line.
+- `Key: value` lines directly under `Status:` (no blank line between) are fields. `Kind: question`
+  marks an entry that waits for the owner's answer: the ATC view shows it as a question card, and
+  it is the one thing that wakes a muted topic (see [Attention](#attention)). Other fields (e.g.
+  `Parent:`) are the view's; `atc` keeps them but reads only `Kind:`.
 - `## ` lines are entry headings only after `---`; use `###` or lower inside an entry.
 
 ### Status
@@ -133,6 +138,16 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
 | `atc commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
 | `atc log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
+| `atc topics [--json] [--follow]` | topics in view order: pinned, normal, muted, hidden, each by frecency score; see [Topic order](#topic-order). |
+| `atc pin TOPIC [1d\|3d\|7d]` | keeps TOPIC on top until the end of that calendar day (default `1d`, today). |
+| `atc unpin TOPIC` | ends the pin. |
+| `atc mute TOPIC 8h\|1d\|3d\|7d` | hides TOPIC for that long. |
+| `atc hide TOPIC` | hides TOPIC with no end. |
+| `atc unmute TOPIC [--why TEXT] [--as NAME]` | ends a mute or hide; with `--why`, the view shows "unmuted by NAME: TEXT" for a day. |
+| `atc attention [--json]` | the live pin, mute and hide records, with their ends. |
+
+`pin`, `mute`, `hide`, `unpin` and `unmute` take `--as NAME` for the `by` field; without it the
+record says `me`. They write `attention.json`, not the task notes, so they do not commit.
 
 `done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
 and refuse if it changed while they edited it; run them again. `done` and `drop` also release a
@@ -182,6 +197,72 @@ the first time `atc` looks for it, so a consumer neither repeats nor skips event
   the cursor, and exits. Without `--cursor` it waits for commits after the current one. It
   polls `HEAD` every 2 s; it does not watch files.
 - `--follow` repeats `--wait` until interrupted, for a person at a terminal.
+
+## Attention
+
+Pins and mutes are the owner's attention, kept in `$ATC_STATE_DIR/attention.json`, outside git:
+they change many times a day, and a commit per key press would flood `atc log` and wake every
+`--wait`. They change what the ATC view shows, not what ATC or agents do.
+
+| state | band in `atc topics` | ends when | command |
+| --- | --- | --- | --- |
+| pinned | `pinned`, top | its day ends, or `atc unpin` | `atc pin TOPIC [1d\|3d\|7d]`, default `1d` |
+| normal | `normal` | n/a | default |
+| muted | `muted` | its time ends, a wake-up, or `atc unmute` | `atc mute TOPIC 8h\|1d\|3d\|7d` |
+| hidden | `hidden` | a wake-up, or `atc unmute` | `atc hide TOPIC` (= mute with no end) |
+
+- **Pins count calendar days**, today being day 1: `1d` ends at local midnight tonight, `3d` at
+  the end of the day after tomorrow, `7d` at the end of the 7th day. Local means `$ATC_TZ` (an
+  IANA zone name; the sandbox runs in UTC), else the system zone. `pin 1d` at 23:50 lasts ten
+  minutes; that is intended.
+- **Mutes count wall-clock time** (`8h` = 8 hours from now).
+- **Wake-up** (derived on read, nothing is written): a muted or hidden topic shows as `normal`
+  when it has an open `Kind: question` entry that first reached the repo (first commit of its
+  heading in `TOPIC/TODO.md`, or not committed yet) after the mute was set. Nothing else wakes it:
+  not commits, notes, closed entries, a new P0 or an agent that waits. The record stays until it
+  ends or the owner acts; a new `atc mute` or `hide` (a new `at`) puts the topic back to sleep.
+  `atc topics` reports the wake-up as `woken: {"by": "question", "why": "<ref>"}`.
+- **Manual wake-up**: `atc unmute TOPIC [--why TEXT] --as NAME` removes the record. With `--why`,
+  the reason is kept for 24 h for the view to flash: `woken: {"by": NAME, "why": TEXT}`.
+- One record per topic; a new command replaces the old one, whatever its kind. Expired records
+  are dropped on the next write. `unpin` refuses a topic that is not pinned, `unmute` one that is
+  not muted or hidden. All take a topic that has a `TODO.md`.
+
+The file is written by `atc` only, under a lock, temporary file then rename, so parallel writers
+keep each other's records. A host session reads it as data (JSON), never runs it.
+
+```
+{"version": 1,
+ "topics": {
+   "delta": {"set": "mute", "until": "2026-10-24T08:00:00Z", "at": "2026-10-23T16:00:00Z", "by": "me"},
+   "uc":    {"set": "pin",  "until": "2026-10-23T22:00:00Z", "at": "2026-10-23T16:05:00Z", "by": "me"},
+   "az":    {"set": "mute", "until": null,                   "at": "2026-10-23T16:07:00Z", "by": "me"}},
+ "woken": {"colmap-writes": {"at": "2026-10-23T17:00:00Z", "by": "ATC", "why": "P3 landed, PR needs you"}}}
+```
+
+`ATC_NOW=<YYYY-MM-DDTHH:MM:SSZ>` fixes the clock, for tests.
+
+## Topic order
+
+`atc topics` lists every topic that has a `TODO.md`, in the order the ATC view shows them: by
+band (pinned, normal, muted, hidden), inside a band by frecency score, highest first, ties by
+topic name. One line per topic; `--json` gives
+`{"topic", "band", "score", "until", "woken": {"by", "why"} | null}`, `until` being the end of
+the pin or mute, if any. `--follow` prints the whole list again whenever it changes (a commit, an
+attention write, a pin or mute that runs out; polled every 2 s), with a blank line between lists.
+
+    score(topic) = Σ weight(e) · 2^(−age(e) / 3 d)     over the events of the last 14 days
+
+| event | weight |
+| --- | --- |
+| owner commit or TODO edit in the topic (agent `me`) | 3 |
+| agent `claim`, `release`, `note`, `block`, `done`, `drop`, `create` | 1 |
+| agent `commit` | 0.5 |
+
+An event belongs to a topic by its ref (the tool kinds), or by the first path component of each
+file it touched (`commit`); a commit outside every topic counts for none. Nothing is stored: the
+score is computed again on each call, from `atc log`. Priority is not in the score; to keep a
+topic on top, pin it. The half-life and weights are first guesses, printed so they can be tuned.
 
 ## Example
 

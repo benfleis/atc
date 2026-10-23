@@ -14,14 +14,21 @@
                                      commit these paths only, with an `Agent: NAME` trailer
   atc log [--cursor NAME] [--now] [--wait | --follow] [--json | --brief]
                                      events (commits) since the cursor, or from now on
+  atc topics [--json] [--follow]     topics in view order: pinned, normal, muted, hidden; by frecency
+  atc pin TOPIC [1d|3d|7d]           keep TOPIC on top until the end of that day (default 1d)
+  atc mute TOPIC 8h|1d|3d|7d         hide TOPIC for that long; a new question entry wakes it
+  atc hide TOPIC                     mute with no end
+  atc unpin|unmute TOPIC [--why TEXT]
+                                     clear the record; --why is shown by the view
+  atc attention [--json]             the pin, mute and hide records
 
-Every command that writes also commits what it wrote. REF is `<topic>/<date>: <title>`, as in
+Every command that writes the task notes also commits what it wrote; pin, mute and hide write
+$ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
 the entry heading; a unique prefix of the title is enough. `tasks` is the tool's old name and
 still runs it.
 """
 
 import argparse
-import datetime
 import fcntl
 import json
 import os
@@ -29,15 +36,24 @@ import re
 import subprocess
 import sys
 import time
+import zoneinfo
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 CLAIMS = ROOT / "atc" / "claims.log"
 STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
+ATTENTION = STATE_DIR / "attention.json"
 POLL_SECONDS = 2
 BRIEF_WIDTH = 100
 HUMAN = "me"
 GIT_TRIES = 5
+HALF_LIFE_DAYS, WINDOW_DAYS = 3, 14
+WEIGHT_OWNER, WEIGHT_AGENT, WEIGHT_COMMIT = 3, 1, 0.5
+PIN_DAYS = {"1d": 1, "3d": 3, "7d": 7}
+MUTE_HOURS = {"8h": 8, "1d": 24, "3d": 72, "7d": 168}
+WOKEN_HOURS = 24
+BANDS = ("pinned", "normal", "muted", "hidden")
 
 HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?|undated): (.+?)\s*$")
 PRIO = re.compile(r"^\*\*P(\d)\*\*")
@@ -45,6 +61,7 @@ PRIO_ITEM = re.compile(r"^- (\d{4}-\d{2}(?:-\d{2})?|undated) (.+?)(?: -- |$)")
 STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
 REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
 NAME = re.compile(r"^[\w.-]+$")
+FIELD = re.compile(r"^([A-Z][a-z]+): (.*\S)\s*$")
 EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|create) (.+)$")
 
 
@@ -52,6 +69,7 @@ class Entry:
     def __init__(self, topic, date, title, line):
         self.topic, self.date, self.title, self.line = topic, date, title, line
         self.status, self.arg, self.status_line = None, "", None
+        self.fields = {}  # `Key: value` lines right after Status, e.g. kind -> question
 
     @property
     def ref(self):
@@ -67,7 +85,7 @@ class Entry:
 def parse(path):
     topic = path.parent.name
     entries, prios = [], []
-    level, in_log, cur = None, False, None
+    level, in_log, cur, in_fields = None, False, None, False
     for n, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.rstrip()
         if line == "---":
@@ -84,10 +102,17 @@ def parse(path):
         if m := HEADING.match(line):
             cur = Entry(topic, m[1], m[2], n)
             entries.append(cur)
+            in_fields = False
         elif cur and cur.status is None and line:
             if m := STATUS.match(line):
                 cur.status, cur.arg, cur.status_line = m[1], m[2], n
+                in_fields = True
             cur.status = cur.status or "missing"
+        elif cur and in_fields:
+            if m := FIELD.match(line):
+                cur.fields[m[1].lower()] = m[2]
+            else:
+                in_fields = False
     return entries, prios
 
 
@@ -246,8 +271,36 @@ def replace_checked(path, text, before):
 # --- commands that write -----------------------------------------------------------------------
 
 
+def now():
+    """UTC, to the second. ATC_NOW=<YYYY-MM-DDTHH:MM:SSZ> fixes it, for tests."""
+    fixed = os.environ.get("ATC_NOW")
+    return parse_ts(fixed) if fixed else datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fmt_ts(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        sys.exit(f"atc: not a UTC time: {s!r}")
+
+
 def now_utc():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return fmt_ts(now())
+
+
+def local_zone():
+    """$ATC_TZ, else the system zone (the sandbox runs in UTC, so ATC_TZ names the owner's day)."""
+    name = os.environ.get("ATC_TZ")
+    if not name:
+        return datetime.now().astimezone().tzinfo
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        sys.exit(f"atc: unknown ATC_TZ {name!r}")
 
 
 def cmd_claim(args, op):
@@ -324,7 +377,7 @@ def cmd_note(args):
     text = path.read_text()
     if "---" not in (line.rstrip() for line in text.splitlines()):
         sys.exit(f"atc: {path} has no `---` line before its log")
-    date = datetime.date.today().isoformat()
+    date = datetime.now().date().isoformat()
     if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
         sys.exit(f"atc: {args.topic}/{date}: {title} exists")
     body = "" if sys.stdin.isatty() else sys.stdin.read().strip()
@@ -359,18 +412,19 @@ def head():
     return git("rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).stdout.strip() or None
 
 
-def events(since, until):
-    """Commits in since..until, oldest first; since=None means all of history."""
+def events(since, until, after=None):
+    """Commits in since..until, oldest first; since=None means all of history, `after` a datetime floor."""
     if until is None or since == until:
         return []
     fmt = "%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Agent,valueonly,separator=%x2C)%x1f"
     rng = f"{since}..{until}" if since else until
-    out = git("-c", "core.quotePath=false", "log", "--reverse", "--name-only", f"--format={fmt}", rng).stdout
+    floor = [f"--since={int(after.timestamp())}"] if after else []
+    out = git("-c", "core.quotePath=false", "log", "--reverse", "--name-only", f"--format={fmt}", *floor, rng).stdout
     evs = []
     for rec in out.split("\x1e")[1:]:
         sha, at, subject, agent, files = rec.split("\x1f")
         m = EVENT.match(subject)
-        t = datetime.datetime.fromtimestamp(int(at), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t = datetime.fromtimestamp(int(at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         evs.append(
             {
                 "time": t,
@@ -400,7 +454,7 @@ def cursor_path(name):
 
 def brief(ev):
     """One line of at most BRIEF_WIDTH columns: local time, agent, kind, then the cut subject."""
-    t = datetime.datetime.strptime(ev["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).astimezone()
+    t = parse_ts(ev["time"]).astimezone()
     when = t.strftime("%Y-%m-%d %H:%M")
     agent = ev["agent"] if len(ev["agent"]) <= 12 else ev["agent"][:11] + "…"
     line = f"{when} {agent:<12} {ev['kind']:<7} {ev['ref']}"
@@ -448,6 +502,198 @@ def cmd_log(args):
                 if cur:
                     save_cursor(cur, since)
             if not blocking or (evs and not args.follow):
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+# --- attention and topic order --------------------------------------------------------------------
+
+
+def topics():
+    return sorted(p.parent.name for p in ROOT.glob("*/TODO.md"))
+
+
+def must_topic(name):
+    if not NAME.match(name) or not (ROOT / name / "TODO.md").exists():
+        sys.exit(f"atc: no topic {name!r} in {ROOT}")
+    return name
+
+
+def expired(rec, t):
+    return rec.get("until") is not None and parse_ts(rec["until"]) <= t
+
+
+def read_attention():
+    """The live records: expired pins and mutes, and stale wake-ups, read as absent."""
+    try:
+        data = json.loads(ATTENTION.read_text())
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"atc: cannot read {ATTENTION}: {e}")
+    t = now()
+    recs = {k: v for k, v in (data.get("topics") or {}).items() if not expired(v, t)}
+    woken = {k: v for k, v in (data.get("woken") or {}).items() if parse_ts(v["at"]) + timedelta(hours=WOKEN_HOURS) > t}
+    return {"version": 1, "topics": recs, "woken": woken}
+
+
+def edit_attention(change):
+    """Read, change and write the file under a lock, so parallel writers keep each other's records."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(ATTENTION.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_attention()
+        change(data)
+        tmp = ATTENTION.with_name(f".{ATTENTION.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp, ATTENTION)
+
+
+def by_name(args):
+    return args.as_ or os.environ.get("TASKS_AGENT") or HUMAN
+
+
+def cmd_attention_set(args):
+    topic = must_topic(args.topic)
+    t = now()
+    if args.cmd == "pin":
+        days = PIN_DAYS.get(args.span or "1d")
+        if days is None:
+            sys.exit(f"atc: pin takes {', '.join(PIN_DAYS)}, not {args.span!r}")
+        # Calendar days, today being day 1: the pin ends at local midnight after `days` days.
+        local = t.astimezone(local_zone())
+        until = datetime.combine(local.date() + timedelta(days=days), datetime.min.time(), tzinfo=local.tzinfo)
+        rec = {"set": "pin", "until": fmt_ts(until)}
+    elif args.cmd == "mute":
+        hours = MUTE_HOURS.get(args.span)
+        if hours is None:
+            sys.exit(f"atc: mute takes {', '.join(MUTE_HOURS)}, not {args.span!r}")
+        rec = {"set": "mute", "until": fmt_ts(t + timedelta(hours=hours))}
+    else:
+        rec = {"set": "mute", "until": None}
+    rec.update(at=fmt_ts(t), by=by_name(args))
+
+    def change(data):
+        data["topics"][topic] = rec
+
+    edit_attention(change)
+    print(f"{topic}  {args.cmd}  until {rec['until'] or '-'}")
+
+
+def cmd_attention_clear(args):
+    topic = must_topic(args.topic)
+    want = "pin" if args.cmd == "unpin" else "mute"
+
+    def change(data):
+        rec = data["topics"].get(topic)
+        if not rec or rec["set"] != want:
+            sys.exit(f"atc: {topic} is not {'pinned' if want == 'pin' else 'muted'}")
+        del data["topics"][topic]
+        if args.cmd == "unmute" and args.why:
+            data["woken"][topic] = {"at": now_utc(), "by": by_name(args), "why": args.why}
+
+    edit_attention(change)
+
+
+def cmd_attention(args):
+    data = read_attention()
+    if args.json:
+        print(json.dumps(data))
+        return
+    for topic, rec in sorted(data["topics"].items()):
+        kind = rec["set"] if rec["until"] or rec["set"] == "pin" else "hide"
+        print(f"{topic:<16} {kind:<5} until {rec['until'] or '-':<20}  by {rec['by']} at {rec['at']}")
+    for topic, w in sorted(data["woken"].items()):
+        print(f"{topic:<16} woken by {w['by']} at {w['at']}: {w['why']}")
+
+
+def event_topics(ev, known):
+    """The topics an event belongs to: by its ref, or for plain commits by the files it touched."""
+    if ev["kind"] == "create":
+        return {ev["ref"]} & known
+    if ev["kind"] != "commit":
+        m = REF.match(ev["ref"])
+        return {m[1]} & known if m else set()
+    return {f.split("/", 1)[0] for f in ev["files"]} & known
+
+
+def scores(known, t):
+    """Frecency: owner events weigh 3, agent tool events 1, agent commits 0.5; halved every 3 days."""
+    score = dict.fromkeys(known, 0.0)
+    for ev in events(None, head(), after=t - timedelta(days=WINDOW_DAYS)):
+        age = max(0.0, (t - parse_ts(ev["time"])).total_seconds() / 86400)
+        if ev["agent"] == HUMAN:
+            w = WEIGHT_OWNER
+        elif ev["kind"] == "commit":
+            w = WEIGHT_COMMIT
+        else:
+            w = WEIGHT_AGENT
+        for topic in event_topics(ev, known):
+            score[topic] += w * 2 ** (-age / HALF_LIFE_DAYS)
+    return score
+
+
+def first_committed(e):
+    """When the entry's heading first reached the repo; None if it is not committed yet."""
+    out = git("log", "--reverse", "--format=%ct", "-S", f"## {e.date}: {e.title}", "--", f"{e.topic}/TODO.md").stdout
+    return datetime.fromtimestamp(int(out.split()[0]), timezone.utc) if out.split() else None
+
+
+def question_since(topic, entries, at):
+    """Ref of an open `Kind: question` entry first committed after `at`: the one thing that wakes a mute."""
+    for e in entries:
+        if e.topic == topic and e.status == "open" and e.fields.get("kind") == "question":
+            first = first_committed(e)
+            if first is None or first > at:
+                return e.ref
+    return None
+
+
+def topic_rows():
+    t = now()
+    known = set(topics())
+    entries, _ = load()
+    att = read_attention()
+    score = scores(known, t)
+    rows = []
+    for name in sorted(known):
+        rec = att["topics"].get(name)
+        band, until, woken = "normal", None, None
+        if rec and rec["set"] == "pin":
+            band, until = "pinned", rec["until"]
+        elif rec:
+            band, until = ("muted", rec["until"]) if rec["until"] else ("hidden", None)
+            if q := question_since(name, entries, parse_ts(rec["at"])):
+                band, until, woken = "normal", None, {"by": "question", "why": q}
+        if woken is None and (w := att["woken"].get(name)):
+            woken = {"by": w["by"], "why": w["why"]}
+        rows.append({"topic": name, "band": band, "score": round(score[name], 3), "until": until, "woken": woken})
+    rows.sort(key=lambda r: (BANDS.index(r["band"]), -r["score"], r["topic"]))
+    return rows
+
+
+def cmd_topics(args):
+    require_repo()
+    last = None
+    try:
+        while True:
+            rows = topic_rows()
+            if args.json:
+                out = "\n".join(json.dumps(r) for r in rows)
+            else:
+                out = "\n".join(
+                    f"{r['band']:<7} {r['score']:>7.2f}  {r['topic']:<16} {r['until'] or '':<20}"
+                    + (f"  woken by {r['woken']['by']}: {r['woken']['why']}" if r["woken"] else "")
+                    for r in rows
+                )
+            if out != last:
+                # In --follow, a blank line separates one full list from the next.
+                print(("\n" if last is not None else "") + out)
+                sys.stdout.flush()
+                last = out
+            if not args.follow:
                 return
             time.sleep(POLL_SECONDS)
     except KeyboardInterrupt:
@@ -510,6 +756,24 @@ def main():
     form = lg.add_mutually_exclusive_group()
     form.add_argument("--json", action="store_true", help="one JSON object per event")
     form.add_argument("--brief", "--oneline", action="store_true", help=f"one line of at most {BRIEF_WIDTH} columns")
+    tp = sub.add_parser("topics")
+    tp.add_argument("--json", action="store_true", help="one JSON object per topic")
+    tp.add_argument("--follow", action="store_true", help="print the list again whenever it changes")
+    for op in ("pin", "mute"):
+        c = sub.add_parser(op)
+        c.add_argument("topic")
+        c.add_argument(
+            "span", nargs="?" if op == "pin" else None, help=", ".join(PIN_DAYS if op == "pin" else MUTE_HOURS)
+        )
+        c.add_argument("--as", dest="as_")
+    sub.add_parser("hide").add_argument("topic")
+    sub.choices["hide"].add_argument("--as", dest="as_")
+    for op in ("unpin", "unmute"):
+        c = sub.add_parser(op)
+        c.add_argument("topic")
+        c.add_argument("--why", help="kept for a day, for the view to show")
+        c.add_argument("--as", dest="as_")
+    sub.add_parser("attention").add_argument("--json", action="store_true")
     args = ap.parse_args()
     if args.cmd == "ready":
         cmd_ready(args)
@@ -525,8 +789,16 @@ def main():
         cmd_create(args)
     elif args.cmd == "commit":
         cmd_commit(args)
-    else:
+    elif args.cmd == "log":
         cmd_log(args)
+    elif args.cmd == "topics":
+        cmd_topics(args)
+    elif args.cmd in ("pin", "mute", "hide"):
+        cmd_attention_set(args)
+    elif args.cmd in ("unpin", "unmute"):
+        cmd_attention_clear(args)
+    else:
+        cmd_attention(args)
 
 
 if __name__ == "__main__":
