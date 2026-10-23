@@ -1,8 +1,8 @@
 # Task notes format
 
-`bin/tasks` reads a tree of plain Markdown TODO files and treats them as a work queue. This file
+`bin/atc` reads a tree of plain Markdown TODO files and treats them as a work queue. This file
 describes that format, the commit rule for the tree, and the commands. People and agents edit the
-files by hand or through `tasks`; each `tasks` command that writes also commits what it wrote.
+files by hand or through `atc`; each `atc` command that writes also commits what it wrote.
 
 ## Layout
 
@@ -10,7 +10,9 @@ files by hand or through `tasks`; each `tasks` command that writes also commits 
 $TASKS_DIR/                 a git work tree; default /opt/workspace/state/tasks
   <topic>/TODO.md           one per long-lived topic
   atc/claims.log            who holds which entry
-  reviews/<date>/<name>/    agent output, by date and agent (a convention; tasks does not read it)
+  reviews/<date>/<name>/    agent output, by date and agent (a convention; atc does not read it)
+$ATC_STATE_DIR/             not in git; default /opt/workspace/state/atc
+  cursors/<name>            `atc log --cursor` positions, one per consumer
 ```
 
 A topic is the name of its directory: `[A-Za-z0-9_.-]+`. Only `*/TODO.md` one level down is read.
@@ -35,7 +37,7 @@ A TODO file has two parts, split by a line that is exactly `---`:
 - Any other line that starts with `**` closes the level.
 - Under a level, each item is `- <date> <words>`, optionally followed by ` -- <note>`.
 - An item names a log entry loosely: the entry with the same date and the most words in common
-  with the item's text (`tasks check` reports an item that matches no entry). Use the entry's
+  with the item's text (`atc check` reports an item that matches no entry). Use the entry's
   title, or a short form of it.
 
 Everything else above `---` (headings, prose) is ignored.
@@ -96,7 +98,7 @@ Lines that do not have this shape (e.g. a `#` header) are ignored.
 
 Any agent may commit in the task-notes repo, by path only:
 
-- Commit only your own output (`reviews/<date>/<name>/`, or your task dir) and the files `tasks`
+- Commit only your own output (`reviews/<date>/<name>/`, or your task dir) and the files `atc`
   manages (TODO files, `atc/claims.log`).
 - Never `git add -A`, `git add .` or `git commit -a`. The tree is shared: it holds other agents'
   half-written files and the user's edits.
@@ -105,7 +107,7 @@ Any agent may commit in the task-notes repo, by path only:
   means the human.
 - Do not change the repo's git config or hooks.
 
-`tasks commit` does all of this. The commands that write use it too.
+`atc commit` does all of this. The commands that write use it too.
 
 Why agents commit and not only the host: the host already runs code that sandboxed agents wrote
 (builds, tests), so host-only commits add no safety. They only cost round trips, and they turn
@@ -114,23 +116,23 @@ commits, the log is the event stream (see [Events](#events)).
 
 ## Commands
 
-The agent name comes from `--as NAME` or `$TASKS_AGENT`; it must not contain spaces. The
-commands that write refuse to run without it. Paths are
-absolute or relative to `$TASKS_DIR`.
+The tool is `atc`; `tasks`, its old name, still runs it for a while. The agent name comes from
+`--as NAME` or `$TASKS_AGENT`; it must not contain spaces. The commands that write refuse to run
+without it. Paths are absolute or relative to `$TASKS_DIR`.
 
 | command | does |
 | --- | --- |
-| `tasks ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
-| `tasks check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. |
-| `tasks claim REF --as NAME` | claims an entry. Do this before you start on it. |
-| `tasks release REF --as NAME` | gives a claim back. |
-| `tasks done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
-| `tasks drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
-| `tasks block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
-| `tasks note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
-| `tasks create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
-| `tasks commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
-| `tasks log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
+| `atc ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
+| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. |
+| `atc claim REF --as NAME` | claims an entry. Do this before you start on it. |
+| `atc release REF --as NAME` | gives a claim back. |
+| `atc done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
+| `atc drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
+| `atc block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
+| `atc note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
+| `atc create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
+| `atc commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
+| `atc log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
 
 `done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
 and refuse if it changed while they edited it; run them again. `done` and `drop` also release a
@@ -138,7 +140,7 @@ claim on the entry, whoever holds it, in the same commit.
 
 ## Events
 
-Each commit in the task-notes repo is an event. `tasks log` prints one line per event, oldest
+Each commit in the task-notes repo is an event. `atc log` prints one line per event, oldest
 first:
 
 ```
@@ -168,8 +170,10 @@ are fixed-width columns; the ref or subject fills the rest and ends in `…` whe
 ```
 
 A **cursor** remembers the last event a consumer saw: `--cursor NAME` keeps the last-seen commit in
-`$XDG_STATE_HOME/atc/NAME` (default `~/.local/state/atc/NAME`). Without a cursor file, `log`
-shows all of history; each run then moves the cursor to the newest event it printed.
+`$ATC_STATE_DIR/cursors/NAME` (default `/opt/workspace/state/atc/cursors/NAME`; not in git).
+Without a cursor file, `log` shows all of history; each run then moves the cursor to the newest
+event it printed. A cursor still at the old place, `$XDG_STATE_HOME/atc/NAME`, is copied over
+the first time `atc` looks for it, so a consumer neither repeats nor skips events.
 
 - `--now` skips the events so far, like `journalctl -b` skips earlier boots: only commits after
   the current one count. With `--cursor`, it moves the cursor to the current commit.
@@ -214,11 +218,11 @@ Status: done 3f2a9c1
 ```
 
 ```
-$ tasks ready --all
+$ atc ready --all
 P0  web        ready    2026-10-12: Login fails behind the proxy
 P1  web        blocked  2026-10-15: Move CI to the new runner  <- ops/2026-10-14: New runner pool
-$ tasks claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
+$ atc claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
 3f1e2d4 chore(tasks): claim web/2026-10-12: Login fails behind the proxy
-$ tasks log | tail -1
+$ atc log | tail -1
 2026-10-17T12:30:05Z  LOGIN-FIX  claim  web/2026-10-12: Login fails behind the proxy
 ```

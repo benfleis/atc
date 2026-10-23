@@ -1,15 +1,15 @@
 #!/usr/bin/env -S python3 -I
-"""End-to-end test of bin/tasks against a throwaway task-notes repo. Run: python3 tests/test_tasks.py"""
+"""End-to-end test of bin/atc against a throwaway task-notes repo. Run: python3 tests/test_atc.py"""
 
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 
-TASKS = Path(__file__).resolve().parent.parent / "bin" / "tasks"
+ATC = Path(__file__).resolve().parent.parent / "bin" / "atc"
+TASKS = ATC.with_name("tasks")  # the old name, a symlink
 
 WEB_TODO = """\
 # web TODO
@@ -51,7 +51,8 @@ def main():
         env = {
             **os.environ,
             "TASKS_DIR": str(root),
-            "XDG_STATE_HOME": str(Path(tmp) / "state"),
+            "ATC_STATE_DIR": str(Path(tmp) / "atc-state"),
+            "XDG_STATE_HOME": str(Path(tmp) / "xdg-state"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "test",
@@ -61,12 +62,11 @@ def main():
         }
         env.pop("TASKS_AGENT", None)
 
-        def run(*args, stdin="", ok=True):
-            p = subprocess.run(
-                [sys.executable, TASKS, *args], check=False, env=env, input=stdin, capture_output=True, text=True
-            )
-            assert (p.returncode == 0) == ok, f"tasks {' '.join(args)}: rc={p.returncode}\n{p.stdout}{p.stderr}"
-            return p.stdout
+        def run(*args, stdin="", ok=True, exe=ATC):
+            """stdout of a run that must succeed; stderr of one that must fail."""
+            p = subprocess.run([exe, *args], check=False, env=env, input=stdin, capture_output=True, text=True)
+            assert (p.returncode == 0) == ok, f"atc {' '.join(args)}: rc={p.returncode}\n{p.stdout}{p.stderr}"
+            return p.stdout if ok else p.stderr
 
         def git(*args):
             return subprocess.run(
@@ -89,7 +89,8 @@ def main():
 
         # claim / release
         run("claim", "web/2026-10-12: Login", "--as", "A1")
-        run("claim", "web/2026-10-12: Login", "--as", "B2", ok=False)
+        err = run("claim", "web/2026-10-12: Login", "--as", "B2", ok=False)
+        assert err.startswith("atc: held by A1 since "), err
         assert "Login fails" not in run("ready")
         ev = events()[-1]
         assert (ev["agent"], ev["kind"], ev["ref"]) == (
@@ -134,14 +135,24 @@ def main():
         kinds = [e["kind"] for e in events()]
         assert kinds == ["commit", "claim", "note", "block", "done", "commit"], kinds
 
-        # cursor: everything once, then nothing
+        # cursor: everything once, then nothing; it lives under ATC_STATE_DIR
         assert len(run("log", "--cursor", "atc").splitlines()) == 6
         assert run("log", "--cursor", "atc") == ""
+        cursor = Path(tmp) / "atc-state" / "cursors" / "atc"
+        assert cursor.read_text().strip() == git("rev-parse", "HEAD").strip()
+
+        # a cursor still in the old place ($XDG_STATE_HOME/atc) is copied over on first use
+        shas = [e["sha"] for e in events()]
+        old = Path(tmp) / "xdg-state" / "atc" / "moved"
+        old.parent.mkdir(parents=True)
+        old.write_text(shas[-3] + "\n")
+        assert [e["sha"] for e in events("--cursor", "moved")] == shas[-2:]
+        assert (cursor.with_name("moved")).read_text().strip() == shas[-1]
+        assert old.read_text().strip() == shas[-3], "the old file is left alone"
+        assert run("log", "--cursor", "moved") == ""
 
         # --wait blocks until another process commits
-        waiter = subprocess.Popen(
-            [sys.executable, TASKS, "log", "--wait", "--cursor", "atc"], env=env, stdout=subprocess.PIPE, text=True
-        )
+        waiter = subprocess.Popen([ATC, "log", "--wait", "--cursor", "atc"], env=env, stdout=subprocess.PIPE, text=True)
         time.sleep(1)
         assert waiter.poll() is None, "log --wait returned with no new event"
         run("note", "ops", "Wake up", "--as", "A1")
@@ -174,6 +185,11 @@ def main():
         assert run("log", "--oneline") == run("log", "--brief")
 
         run("check")
+
+        # the old name still runs the same tool
+        assert run("ready", "--all", exe=TASKS) == run("ready", "--all")
+        assert run("log", "--brief", exe=TASKS) == run("log", "--brief")
+        assert run("done", "web/2026-10-12: Login", "x", "--as", "A1", ok=False, exe=TASKS).startswith("atc: ")
     print("ok")
 
 

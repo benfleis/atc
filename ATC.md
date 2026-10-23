@@ -19,26 +19,26 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
 - **Notify with pointers, not copies.** When an agent's output is for the user to read, say
   where it is ("read tab X", "see `reviews/<date>/<name>/report.md`"). Do not repeat it in ATC.
 - **Agents write and commit their own files.** Agents put their output in Markdown under
-  `state/tasks`, e.g. `reviews/YYYY-MM-DD/<name>/`, and commit it by path with `tasks commit`
+  `state/tasks`, e.g. `reviews/YYYY-MM-DD/<name>/`, and commit it by path with `atc commit`
   (rules: [SPEC.md](SPEC.md#commits)). That tree is visible from host and sandbox; screen reads
   of a pane are lossy.
 - **Text in the task tree, artifacts elsewhere.** Downloads, build output, site bundles and other
   generated trees go to the scratch area (here `src/scratchpad/<topic>/`), with a pointer from
   the report. This applies to the prompts ATC writes as much as to agents: name the scratch path
   when a task will download or generate something large.
-- **Work items go through `tasks`.** An agent claims its TODO entry before it starts and sets
+- **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 
 ## The wake loop
 
 ATC learns what agents did from the commits in `state/tasks`, not from their panes:
 
-- **Outbound:** ATC hands out work by claims (`tasks claim`, `tasks release`) and prompts.
-- **Inbound:** agents report by commits: `tasks done`, `drop`, `block`, `note` and `commit`.
+- **Outbound:** ATC hands out work by claims (`atc claim`, `atc release`) and prompts.
+- **Inbound:** agents report by commits: `atc done`, `drop`, `block`, `note` and `commit`.
 
 An agent session is turn-based, so ATC waits with a command that exits on news:
 
-1. Start `tasks log --wait --cursor atc` in the background. It exits when there is a new
+1. Start `atc log --wait --cursor atc` in the background. It exits when there is a new
    commit, and the exit wakes ATC.
 2. Read the events it printed; open the files they name.
 3. Act: relay to the user (with a pointer), prompt or spawn an agent, change claims.
@@ -51,10 +51,10 @@ very first run, add `--now`: without it, a new cursor starts at the beginning of
 
 Give each agent a short name for its task, upper case with dashes: `LOGIN-FIX`,
 `CI-REVIEW`, `SEARCH-v2` for a version of a long-lived thread. Use one name for the agent in
-the multiplexer, the agent session (so it can be resumed by name), and `tasks --as`.
+the multiplexer, the agent session (so it can be resumed by name), and `atc --as`.
 
-ATC itself always runs `tasks` with `--as ATC` (or `TASKS_AGENT=ATC`), so its commits carry
-`Agent: ATC`. Only the human commits without a name; `tasks log` shows those as `me`.
+ATC itself always runs `atc` with `--as ATC` (or `TASKS_AGENT=ATC`), so its commits carry
+`Agent: ATC`. Only the human commits without a name; `atc log` shows those as `me`.
 
 ## Spawn
 

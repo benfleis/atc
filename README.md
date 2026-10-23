@@ -5,25 +5,27 @@ coding agents work in parallel. It has a work queue over plain Markdown TODO fil
 conventions for one agent session that hands out the work. It does not depend on a specific
 agent or terminal multiplexer.
 
-- **`bin/tasks`**: lists ready work, records claims, closes and adds entries, commits by path,
+- **`bin/atc`**: lists ready work, records claims, closes and adds entries, commits by path,
   and streams those commits as events. A single Python 3 file, standard library only; it needs
-  `git`.
-- **[SPEC.md](SPEC.md)**: the TODO file format that `tasks` reads.
+  `git`. `bin/tasks`, its old name, is a symlink to it for a while.
+- **[SPEC.md](SPEC.md)**: the TODO file format that `atc` reads.
 - **[ATC.md](ATC.md)**: the orchestration role: one host session delegates to agents in
   multiplexer panes and keeps the high-level talk. Ends with an example for Claude Code + herdr.
 
 ## Layout
 
 ```
-bin/tasks     the queue tool
-tests/        end-to-end test of bin/tasks on a throwaway repo
+bin/atc       the queue tool; bin/tasks is its old name (a symlink)
+tests/        end-to-end test of bin/atc on a throwaway repo
 SPEC.md       TODO.md format, Status values, refs, claims, commits, commands, events
 ATC.md        how the ATC session spawns, tracks, reaps and respawns agents
 ```
 
 ## Install
 
-The tool works on `$TASKS_DIR` (default `/opt/workspace/state/tasks`), a git work tree. Put `bin/` on your `PATH`:
+The tool works on `$TASKS_DIR` (default `/opt/workspace/state/tasks`), a git work tree, and keeps
+its own state (log cursors) under `$ATC_STATE_DIR` (default `/opt/workspace/state/atc`). Put
+`bin/` on your `PATH`:
 
 ```sh
 export PATH="/opt/workspace/config/atc/bin:$PATH"
@@ -32,7 +34,7 @@ export PATH="/opt/workspace/config/atc/bin:$PATH"
 or link the tool into a directory that is on it:
 
 ```sh
-ln -s /opt/workspace/config/atc/bin/tasks ~/.local/bin/tasks
+ln -s /opt/workspace/config/atc/bin/atc ~/.local/bin/atc
 ```
 
 Keep the checkout where agents in a sandbox can read it but not write it: host sessions run
@@ -42,25 +44,25 @@ this code.
 
 | command | does |
 | --- | --- |
-| `tasks ready [-p N] [--all]` | P0 and P1 work (to PN) that nobody holds and nothing blocks |
-| `tasks check` | entries and refs that do not parse or resolve; run after each edit |
-| `tasks claim REF --as NAME` | take an entry before you start on it |
-| `tasks release REF --as NAME` | give it back |
-| `tasks done REF WHY --as NAME` | `Status: done WHY` |
-| `tasks drop REF WHY --as NAME` | `Status: dropped WHY` |
-| `tasks block REF REF2... --as NAME` | `Status: blocked-by REF2; ...` |
-| `tasks note TOPIC TITLE --as NAME` | a new dated log entry; body from stdin |
-| `tasks create TOPIC --as NAME` | a new topic dir with an empty `TODO.md` |
-| `tasks commit PATH... -m MSG --as NAME` | commit these paths only, with an `Agent:` trailer |
-| `tasks log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | commits as events since the cursor, or from now on |
+| `atc ready [-p N] [--all]` | P0 and P1 work (to PN) that nobody holds and nothing blocks |
+| `atc check` | entries and refs that do not parse or resolve; run after each edit |
+| `atc claim REF --as NAME` | take an entry before you start on it |
+| `atc release REF --as NAME` | give it back |
+| `atc done REF WHY --as NAME` | `Status: done WHY` |
+| `atc drop REF WHY --as NAME` | `Status: dropped WHY` |
+| `atc block REF REF2... --as NAME` | `Status: blocked-by REF2; ...` |
+| `atc note TOPIC TITLE --as NAME` | a new dated log entry; body from stdin |
+| `atc create TOPIC --as NAME` | a new topic dir with an empty `TODO.md` |
+| `atc commit PATH... -m MSG --as NAME` | commit these paths only, with an `Agent:` trailer |
+| `atc log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | commits as events since the cursor, or from now on |
 
 Every command that writes also commits. For example:
 
 ```sh
-tasks claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
-tasks commit reviews/2026-10-17/LOGIN-FIX -m 'docs(reviews): login proxy repro' --as LOGIN-FIX
-tasks done 'web/2026-10-12: Login fails' fixed in 3f2a9c1 --as LOGIN-FIX
-tasks log --wait --cursor atc     # in another session: blocks until the next commit
+atc claim 'web/2026-10-12: Login fails' --as LOGIN-FIX
+atc commit reviews/2026-10-17/LOGIN-FIX -m 'docs(reviews): login proxy repro' --as LOGIN-FIX
+atc done 'web/2026-10-12: Login fails' fixed in 3f2a9c1 --as LOGIN-FIX
+atc log --wait --cursor atc     # in another session: blocks until the next commit
 ```
 
 See [SPEC.md](SPEC.md) for the rest.
@@ -87,5 +89,5 @@ uvx pre-commit run --all-files
 Run the tests (a throwaway repo in a temp dir; takes a few seconds for the `--wait` case):
 
 ```sh
-python3 tests/test_tasks.py
+python3 tests/test_atc.py
 ```
