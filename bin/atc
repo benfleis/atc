@@ -9,6 +9,7 @@
   atc drop REF WHY --as NAME         set `Status: dropped WHY`
   atc block REF REF2... --as NAME    set `Status: blocked-by REF2; ...`
   atc note TOPIC TITLE --as NAME     append a log entry to TOPIC/TODO.md; body from stdin
+  atc append REF [TEXT...] --as NAME add a dated line to the end of an entry; TEXT or stdin
   atc create TOPIC --as NAME         start TOPIC/TODO.md
   atc commit PATH... -m MSG --as NAME
                                      commit these paths only, with an `Agent: NAME` trailer
@@ -66,7 +67,7 @@ STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
 REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
 NAME = re.compile(r"^[\w.-]+$")
 FIELD = re.compile(r"^([A-Z][a-z]+): (.*\S)\s*$")
-EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|create|archive|unarchive) (.+)$")
+EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|append|create|archive|unarchive) (.+)$")
 ARCHIVED_FROM = re.compile(r"^Archived-from: ([\w.-]+)\s*$")
 ARCHIVE_NAME = re.compile(r"^\d{4}-\d{2}-\d{2} - [^/?]+ - [^/]+$")
 
@@ -409,6 +410,43 @@ def cmd_note(args):
     entry = f"## {date}: {title}\n\nStatus: {args.status}\n" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
     commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
+
+
+def cmd_append(args):
+    """One dated line at the end of the entry's body: `- YYYY-MM-DD HH:MMZ TEXT`. Open or closed."""
+    agent = agent_name(args)
+    require_repo()
+    text = " ".join(args.text).strip() if args.text else ("" if sys.stdin.isatty() else sys.stdin.read().strip())
+    if not text:
+        sys.exit("atc: give the text as arguments or on stdin")
+    entries, _ = load()
+    e = must_resolve(args.ref, entries)
+    if e.archived:
+        sys.exit(f"atc: {e.ref} is archived")
+    path = ROOT / e.topic / "TODO.md"
+    before = path.stat()
+    lines = path.read_text().splitlines(keepends=True)
+    fresh = next((x for x in parse(path)[0] if x.date == e.date and x.title == e.title), None)
+    if fresh is None:
+        sys.exit(f"atc: {e.ref} changed under atc; run again")
+    # The entry runs to the next `## ` heading after `---`, or to the end of the file.
+    end = next((i for i in range(fresh.line, len(lines)) if HEADING.match(lines[i].rstrip())), len(lines))
+    while end > fresh.line and not lines[end - 1].strip():
+        end -= 1
+    stamp = now().strftime("%Y-%m-%d %H:%MZ")
+    first, *rest = text.splitlines()
+    new = [f"- {stamp} {first}\n", *(f"  {r}\n" if r.strip() else "\n" for r in rest)]
+    prev = lines[end - 1] if end else ""
+    if not prev.endswith("\n"):
+        lines[end - 1] = prev + "\n"
+    # A blank line before the first appended line, none between appended lines.
+    if not (prev.startswith("- ") and re.match(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z ", prev)):
+        new.insert(0, "\n")
+    tail = lines[end:]
+    if tail and tail[0].strip():
+        new.append("\n")
+    replace_checked(path, "".join(lines[:end] + new + tail), before)
+    commit([path], f"chore(tasks): append {e.ref}", agent)
 
 
 def cmd_create(args):
@@ -865,6 +903,7 @@ def main():
     writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
     writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
     writer("create", ("topic", {}))
+    writer("append", ("ref", {}), ("text", {"nargs": "*"}))
     writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"})).add_argument("-m", required=True)
     lg = sub.add_parser("log")
     lg.add_argument("--cursor", help="remember the last event seen under this name")
@@ -909,6 +948,8 @@ def main():
         cmd_note(args)
     elif args.cmd == "create":
         cmd_create(args)
+    elif args.cmd == "append":
+        cmd_append(args)
     elif args.cmd == "commit":
         cmd_commit(args)
     elif args.cmd == "log":

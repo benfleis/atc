@@ -138,6 +138,7 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
 | `atc block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
 | `atc note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
+| `atc append REF [TEXT...] --as NAME` | adds one line, `- <YYYY-MM-DD HH:MM>Z TEXT` (UTC), at the end of the entry's body; TEXT from the arguments, else stdin (later lines indented two spaces). Open and closed entries both take it; an archived one does not. For the record of an exchange on the entry, e.g. what the owner said and where it went. |
 | `atc create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
 | `atc commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
 | `atc log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |
@@ -154,7 +155,7 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 `pin`, `mute`, `hide`, `unpin` and `unmute` take `--as NAME` for the `by` field; without it the
 record says `me`. They write `attention.json`, not the task notes, so they do not commit.
 
-`done`, `drop`, `block` and `note` write the TODO file as a whole (temporary file, then rename)
+`done`, `drop`, `block`, `note` and `append` write the TODO file as a whole (temporary file, then rename)
 and refuse if it changed while they edited it; run them again. `done` and `drop` also release a
 claim on the entry, whoever holds it, in the same commit.
 
@@ -170,8 +171,8 @@ first:
 - `time`: commit time, UTC, `YYYY-MM-DDTHH:MM:SSZ`.
 - `agent`: the `Agent:` trailer; `me` (the human) if there is none. The git author is not used:
   all commits on a box often share one.
-- `kind`: `claim`, `release`, `done`, `drop`, `block`, `note` or `create` for commits made by
-  those commands (subject `chore(tasks): <kind> <ref>`, or `<topic>` for `create`); `commit` for
+- `kind`: `claim`, `release`, `done`, `drop`, `block`, `note`, `append` or `create` for commits
+  made by those commands (subject `chore(tasks): <kind> <ref>`, or `<topic>` for `create`); `commit` for
   anything else.
 - `ref-or-subject`: the ref for the kinds above, the subject line for `commit`.
 - `[<files>]`: the changed files, shown for `commit` only.
@@ -261,7 +262,7 @@ attention write, a pin or mute that runs out; polled every 2 s), with a blank li
 | event | weight |
 | --- | --- |
 | owner commit or TODO edit in the topic (agent `me`) | 3 |
-| agent `claim`, `release`, `note`, `block`, `done`, `drop`, `create` | 1 |
+| agent `claim`, `release`, `note`, `append`, `block`, `done`, `drop`, `create` | 1 |
 | agent `commit` | 0.5 |
 
 An event belongs to a topic by its ref (the tool kinds), or by the first path component of each

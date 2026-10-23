@@ -121,6 +121,51 @@ def main():
         run("done", "web/2026-10-12: Login", "again", "--as", "A1", ok=False)
         assert run("ready") == "", run("ready")
 
+        # append: dated lines at the end of an entry, open or closed; the next entry stays apart
+        run(
+            "append",
+            "web/2026-10-12: Login",
+            "me",
+            "→",
+            "A1:",
+            "retry",
+            "it",
+            "--as",
+            "ATC",
+            extra={"ATC_NOW": "2026-10-23T13:05:00Z"},
+        )
+        run(
+            "append",
+            "web/2026-10-12: Login",
+            "--as",
+            "ATC",
+            stdin="A1: done\nsecond line\n",
+            extra={"ATC_NOW": "2026-10-23T13:06:00Z"},
+        )
+        assert (
+            "Status: done fixed in abc123\n\n- 2026-10-23 13:05Z me → A1: retry it\n"
+            "- 2026-10-23 13:06Z A1: done\n  second line\n\n## 2026-10-15: Move CI"
+        ) in (root / "web/TODO.md").read_text(), (root / "web/TODO.md").read_text()
+        ev = events()[-1]
+        assert (ev["agent"], ev["kind"], ev["ref"]) == (
+            "ATC",
+            "append",
+            "web/2026-10-12: Login fails behind the proxy",
+        ), ev
+        run("append", "web/2026-10-12: Login", "--as", "ATC", ok=False)  # no text
+        run("append", "web/2026-10-99: Nope", "x", "--as", "ATC", ok=False)
+        run(
+            "append",
+            f"ops/{today}: Runner quota",
+            "last",
+            "entry",
+            "--as",
+            "ATC",
+            extra={"ATC_NOW": "2026-10-23T13:07:00Z"},
+        )
+        assert (root / "ops/TODO.md").read_text().endswith("Ask for 20 more.\n\n- 2026-10-23 13:07Z last entry\n")
+        run("check")
+
         # commit: paths only
         review = root / "reviews" / "2026-10-17" / "A1"
         review.mkdir(parents=True)
@@ -152,10 +197,23 @@ def main():
         assert git("ls-files", "--", "reviews/today") == ""
 
         kinds = [e["kind"] for e in events()]
-        assert kinds == ["commit", "claim", "note", "block", "done", "commit", "commit", "commit", "commit"], kinds
+        assert kinds == [
+            "commit",
+            "claim",
+            "note",
+            "block",
+            "done",
+            "append",
+            "append",
+            "append",
+            "commit",
+            "commit",
+            "commit",
+            "commit",
+        ], kinds
 
         # cursor: everything once, then nothing; it lives under ATC_STATE_DIR
-        assert len(run("log", "--cursor", "atc").splitlines()) == 9
+        assert len(run("log", "--cursor", "atc").splitlines()) == 12
         assert run("log", "--cursor", "atc") == ""
         cursor = Path(tmp) / "atc-state" / "cursors" / "atc"
         assert cursor.read_text().strip() == git("rev-parse", "HEAD").strip()
