@@ -21,6 +21,9 @@
   atc unpin|unmute TOPIC [--why TEXT]
                                      clear the record; --why is shown by the view
   atc attention [--json]             the pin, mute and hide records
+  atc archive TOPIC [--name NAME] --as NAME
+                                     move a finished topic to archive/NAME; asks for NAME at a terminal
+  atc unarchive NAME --as NAME       move it back
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -42,6 +45,7 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 CLAIMS = ROOT / "atc" / "claims.log"
+ARCHIVE = ROOT / "archive"
 STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
 ATTENTION = STATE_DIR / "attention.json"
 POLL_SECONDS = 2
@@ -62,7 +66,9 @@ STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
 REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
 NAME = re.compile(r"^[\w.-]+$")
 FIELD = re.compile(r"^([A-Z][a-z]+): (.*\S)\s*$")
-EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|create) (.+)$")
+EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|create|archive|unarchive) (.+)$")
+ARCHIVED_FROM = re.compile(r"^Archived-from: ([\w.-]+)\s*$")
+ARCHIVE_NAME = re.compile(r"^\d{4}-\d{2}-\d{2} - [^/?]+ - [^/]+$")
 
 
 class Entry:
@@ -70,21 +76,23 @@ class Entry:
         self.topic, self.date, self.title, self.line = topic, date, title, line
         self.status, self.arg, self.status_line = None, "", None
         self.fields = {}  # `Key: value` lines right after Status, e.g. kind -> question
+        self.archived = False
 
     @property
     def ref(self):
         return f"{self.topic}/{self.date}: {self.title}"
 
     def closed(self):
-        return self.status in ("done", "dropped")
+        return self.archived or self.status in ("done", "dropped")
 
     def blockers(self):
         return [r.strip() for r in self.arg.split(";") if r.strip()] if self.status == "blocked-by" else []
 
 
 def parse(path):
+    """Entries, priority items and the `Archived-from:` topic (None for a live TODO)."""
     topic = path.parent.name
-    entries, prios = [], []
+    entries, prios, archived_from = [], [], None
     level, in_log, cur, in_fields = None, False, None, False
     for n, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.rstrip()
@@ -94,6 +102,8 @@ def parse(path):
         if not in_log:
             if m := PRIO.match(line):
                 level = int(m[1])
+            elif m := ARCHIVED_FROM.match(line):
+                archived_from = m[1]
             elif line.startswith("**"):
                 level = None
             elif level is not None and (m := PRIO_ITEM.match(line)):
@@ -113,15 +123,21 @@ def parse(path):
                 cur.fields[m[1].lower()] = m[2]
             else:
                 in_fields = False
-    return entries, prios
+    return entries, prios, archived_from
 
 
 def load():
+    """Live entries and priorities, plus archived entries under their old topic name, all closed."""
     entries, prios = [], []
     for path in sorted(ROOT.glob("*/TODO.md")):
-        e, p = parse(path)
+        e, p, _ = parse(path)
         entries += e
         prios += [(path.parent.name, *x) for x in p]
+    for path in sorted(ARCHIVE.glob("*/TODO.md")):
+        e, _, frm = parse(path)
+        for x in e:
+            x.topic, x.archived = frm or x.topic, True
+        entries += e
     return entries, prios
 
 
@@ -133,6 +149,7 @@ def resolve(ref, entries):
     hits = [e for e in entries if e.topic == topic and e.date == date and e.title.lower().startswith(title)]
     exact = [e for e in hits if e.title.lower() == title]
     hits = exact or hits
+    hits = [e for e in hits if not e.archived] or hits
     if len(hits) != 1:
         return None, f"{len(hits)} entries match {ref!r}"
     return hits[0], None
@@ -248,7 +265,9 @@ def repo_path(p):
 def commit(paths, msg, agent):
     """Commit only these paths, so other agents' half-written files stay out of the commit."""
     rel = [repo_path(str(p)) for p in paths]
-    git("--literal-pathspecs", "add", "--", *rel)
+    # `add` cannot name a path that is gone (a moved topic); `commit -- path` records the removal.
+    if present := [r for r in rel if (ROOT / r).exists()]:
+        git("--literal-pathspecs", "add", "--", *present)
     p = git("--literal-pathspecs", "commit", "-q", "-m", msg, "--trailer", f"Agent: {agent}", "--", *rel, check=False)
     if p.returncode:
         out = (p.stdout + p.stderr).strip()
@@ -363,6 +382,7 @@ def cmd_note(args):
     title = args.title.strip()
     if not NAME.match(args.topic) or not title or "\n" in title:
         sys.exit("atc: give a topic name and a one-line title")
+    not_reserved(args.topic)
     m = STATUS.match(f"Status: {args.status}")
     if not m:
         sys.exit(f"atc: not a status: {args.status!r}")
@@ -391,6 +411,7 @@ def cmd_create(args):
     require_repo()
     if not NAME.match(args.topic):
         sys.exit(f"atc: not a topic name: {args.topic!r}")
+    not_reserved(args.topic)
     path = ROOT / args.topic / "TODO.md"
     if path.exists():
         sys.exit(f"atc: {path} exists")
@@ -403,6 +424,95 @@ def cmd_commit(args):
     agent = agent_name(args)
     require_repo()
     commit(args.paths, args.m, agent)
+
+
+# --- archive -------------------------------------------------------------------------------------
+
+
+def not_reserved(topic):
+    if topic == ARCHIVE.name:
+        sys.exit(f"atc: `{ARCHIVE.name}` is reserved for archived topics")
+
+
+def must_be_committed(rel):
+    """Refuse to move a dir with edits or stray files: the move would commit them, or leave them behind."""
+    out = git("--literal-pathspecs", "status", "--porcelain", "--", rel).stdout
+    if out.strip():
+        sys.exit(f"atc: {rel} has uncommitted changes; commit or remove them first:\n{out.rstrip()}")
+
+
+def archive_name(args, topic):
+    """`<date> - <domain> - <title>`: from --name, else asked for at a terminal with the blanks to fill."""
+    name = args.name
+    if name is None:
+        if not sys.stdin.isatty():
+            sys.exit("atc: give --name '<date> - <domain> - <title>' (no terminal to ask on)")
+        default = f"{datetime.now().date().isoformat()} - ? - {topic}"
+        try:
+            import readline
+
+            readline.set_startup_hook(lambda: readline.insert_text(default))
+            try:
+                name = input("archive as: ")
+            finally:
+                readline.set_startup_hook()
+        except ImportError:
+            name = input(f"archive as [{default}]: ") or default
+    name = name.strip()
+    if not ARCHIVE_NAME.match(name) or name.startswith("."):
+        sys.exit(f"atc: not an archive name: {name!r}; use '<date> - <domain> - <title>'")
+    return name
+
+
+def move_topic(src, dest, text, msg, agent):
+    """Write the TODO head, `git mv` the topic dir, and commit both sides."""
+    path = src / "TODO.md"
+    replace_checked(path, text, path.stat())
+    dest.parent.mkdir(exist_ok=True)
+    git("mv", "--", repo_path(str(src)), repo_path(str(dest)))
+    commit([dest, src], msg, agent)
+
+
+def cmd_archive(args):
+    agent = agent_name(args)
+    require_repo()
+    topic = must_topic(args.topic)
+    entries, _ = load()
+    held = read_claims()
+    busy = [e.ref for e in entries if e.topic == topic and not e.archived and (not e.closed() or e.ref in held)]
+    if busy:
+        sys.exit(f"atc: {topic} still has open, blocked or claimed entries:\n  " + "\n  ".join(busy))
+    must_be_committed(topic)
+    name = archive_name(args, topic)
+    dest = ARCHIVE / name
+    if dest.exists():
+        sys.exit(f"atc: {dest} exists")
+    lines = (ROOT / topic / "TODO.md").read_text().splitlines(keepends=True)
+    split = next((i for i, line in enumerate(lines) if line.rstrip() == "---"), None)
+    if split is None:
+        sys.exit(f"atc: {topic}/TODO.md has no `---` line before its log")
+    lines.insert(split, f"Archived-from: {topic}\n\n")
+    move_topic(ROOT / topic, dest, "".join(lines), f"chore(tasks): archive {topic}", agent)
+
+
+def cmd_unarchive(args):
+    agent = agent_name(args)
+    require_repo()
+    src = ARCHIVE / args.name
+    if "/" in args.name or not (src / "TODO.md").exists():
+        sys.exit(f"atc: no {ARCHIVE.name}/{args.name}/TODO.md")
+    lines = (src / "TODO.md").read_text().splitlines(keepends=True)
+    at = next((i for i, line in enumerate(lines) if ARCHIVED_FROM.match(line.rstrip())), None)
+    if at is None:
+        sys.exit(f"atc: {src / 'TODO.md'} has no `Archived-from:` line")
+    topic = ARCHIVED_FROM.match(lines[at].rstrip())[1]
+    if (ROOT / topic).exists():
+        sys.exit(f"atc: {ROOT / topic} exists")
+    must_be_committed(repo_path(str(src)))
+    del lines[at]
+    if at < len(lines) and at > 0 and not lines[at].strip() and not lines[at - 1].strip():
+        del lines[at]
+    move_topic(src, ROOT / topic, "".join(lines), f"chore(tasks): unarchive {topic}", agent)
 
 
 # --- events ------------------------------------------------------------------------------------
@@ -611,7 +721,7 @@ def cmd_attention(args):
 
 def event_topics(ev, known):
     """The topics an event belongs to: by its ref, or for plain commits by the files it touched."""
-    if ev["kind"] == "create":
+    if ev["kind"] in ("create", "archive", "unarchive"):
         return {ev["ref"]} & known
     if ev["kind"] != "commit":
         m = REF.match(ev["ref"])
@@ -722,6 +832,9 @@ def cmd_check(_):
     for ref in read_claims():
         if resolve(ref, entries)[1]:
             report(f"atc/claims.log: held ref no longer resolves: {ref}")
+    for path in sorted(ARCHIVE.glob("*/TODO.md")):
+        if parse(path)[2] is None:
+            report(f"{path.relative_to(ROOT)}: no `Archived-from:` line above `---`")
     sys.exit(1 if bad else 0)
 
 
@@ -774,6 +887,10 @@ def main():
         c.add_argument("--why", help="kept for a day, for the view to show")
         c.add_argument("--as", dest="as_")
     sub.add_parser("attention").add_argument("--json", action="store_true")
+    writer("archive", ("topic", {})).add_argument(
+        "--name", help="'<date> - <domain> - <title>'; asked for at a terminal"
+    )
+    writer("unarchive", ("name", {}))
     args = ap.parse_args()
     if args.cmd == "ready":
         cmd_ready(args)
@@ -797,6 +914,10 @@ def main():
         cmd_attention_set(args)
     elif args.cmd in ("unpin", "unmute"):
         cmd_attention_clear(args)
+    elif args.cmd == "archive":
+        cmd_archive(args)
+    elif args.cmd == "unarchive":
+        cmd_unarchive(args)
     else:
         cmd_attention(args)
 

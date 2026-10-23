@@ -6,8 +6,8 @@ conventions for one agent session that hands out the work. It does not depend on
 agent or terminal multiplexer.
 
 - **`bin/atc`**: lists ready work, records claims, closes and adds entries, commits by path,
-  streams those commits as events, orders topics by frecency, and keeps the owner's pins and
-  mutes. A single Python 3 file, standard library only; it needs
+  streams those commits as events, orders topics by frecency, keeps the owner's pins and
+  mutes, and archives finished topics. A single Python 3 file, standard library only; it needs
   `git`. `bin/tasks`, its old name, is a symlink to it for a while.
 - **[SPEC.md](SPEC.md)**: the TODO file format that `atc` reads.
 - **[ATC.md](ATC.md)**: the orchestration role: one host session delegates to agents in
@@ -60,6 +60,7 @@ this code.
 | `atc pin TOPIC [1d\|3d\|7d]`, `atc unpin TOPIC` | keep a topic on top until the end of that day |
 | `atc mute TOPIC 8h\|1d\|3d\|7d`, `atc hide TOPIC`, `atc unmute TOPIC [--why TEXT]` | hide a topic for a while, or until a new question or an unmute |
 | `atc attention [--json]` | the live pin, mute and hide records |
+| `atc archive TOPIC [--name NAME] --as NAME`, `atc unarchive NAME --as NAME` | move a finished topic to `archive/NAME/` and back |
 
 Every command that writes the task notes also commits; pins and mutes go to
 `$ATC_STATE_DIR/attention.json`, outside git. For example:

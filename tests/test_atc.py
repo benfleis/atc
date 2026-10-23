@@ -63,12 +63,12 @@ def main():
         env.pop("TASKS_AGENT", None)
 
         def run(*args, stdin="", ok=True, exe=ATC, extra=None):
-            """stdout of a run that must succeed; stderr of one that must fail."""
+            """stdout of a run that must succeed; stdout and stderr of one that must fail."""
             p = subprocess.run(
                 [exe, *args], check=False, env={**env, **(extra or {})}, input=stdin, capture_output=True, text=True
             )
             assert (p.returncode == 0) == ok, f"atc {' '.join(args)}: rc={p.returncode}\n{p.stdout}{p.stderr}"
-            return p.stdout if ok else p.stderr
+            return p.stdout if ok else p.stdout + p.stderr
 
         def git(*args, extra=None):
             return subprocess.run(
@@ -329,6 +329,67 @@ def main():
         writers = [subprocess.Popen([ATC, "pin", f"t{i}"], env=env, stdout=subprocess.DEVNULL) for i in range(6)]
         assert [w.wait(timeout=30) for w in writers] == [0] * 6
         assert set(records()) == {f"t{i}" for i in range(6)}, records()
+
+        # ---- archive ----
+        run("create", "archive", "--as", "A1", ok=False)
+        run("note", "archive", "Nope", "--as", "A1", ok=False)
+        run("create", "fin", "--as", "A1")
+        run("note", "fin", "First", "--as", "A1")
+        run("note", "fin", "Second", "--as", "A1")
+        run("note", "fin", "Third", "--status", "blocked-by ops/2026-10-14: New runner", "--as", "A1")
+        name = "2026-10-23 - infra - fin"
+        # refused while an entry is open, claimed or blocked
+        err = run("archive", "fin", "--name", name, "--as", "A1", ok=False)
+        assert err.startswith("atc: fin still has") and f"fin/{today}: First" in err, err
+        run("done", f"fin/{today}: First", "ok", "--as", "A1")
+        run("claim", f"fin/{today}: Second", "--as", "A1")
+        run("done", f"fin/{today}: Third", "ok", "--as", "A1")
+        assert "Second" in run("archive", "fin", "--name", name, "--as", "A1", ok=False)
+        run("done", f"fin/{today}: Second", "ok", "--as", "A1")
+        # refused without a terminal and no --name, with a malformed name, with stray files
+        assert "no terminal" in run("archive", "fin", "--as", "A1", ok=False)
+        run("archive", "fin", "--name", "fin-old", "--as", "A1", ok=False)
+        run("archive", "fin", "--name", "2026-10-23 - ? - fin", "--as", "A1", ok=False)
+        (root / "fin" / "draft.md").write_text("half written\n")
+        assert "uncommitted" in run("archive", "fin", "--name", name, "--as", "A1", ok=False)
+        (root / "fin" / "draft.md").unlink()
+        run("archive", "fin", "--name", name, "--as", "A1")
+        archived = root / "archive" / name / "TODO.md"
+        assert not (root / "fin").exists() and archived.exists()
+        assert "\nArchived-from: fin\n\n---\n" in archived.read_text(), archived.read_text()
+        assert git("status", "--porcelain") == "?? stray.md\n", git("status", "--porcelain")
+        ev = events()[-1]
+        assert (ev["kind"], ev["ref"]) == ("archive", "fin"), ev
+        assert len(git("log", "--oneline", "--follow", "--", f"archive/{name}/TODO.md").splitlines()) >= 5, (
+            "history follows"
+        )
+        assert "fin" not in {r["topic"] for r in topics()}
+        run("archive", "fin", "--name", name, "--as", "A1", ok=False)  # no such topic any more
+        # an old ref resolves into the archive, as closed
+        run("block", f"web/{today}: Follow me", f"fin/{today}: First", "--as", "A1")
+        web = root / "web" / "TODO.md"
+        web.write_text(f"**P1**\n- {today} Follow me\n\n" + web.read_text())
+        git("commit", "-q", "-m", "docs(web): P1", "--", "web/TODO.md")
+        run("check")
+        assert f"ready    {today}: Follow me" in run("ready", "--all"), run("ready", "--all")
+        run("claim", f"fin/{today}: First", "--as", "A1", ok=False)
+        # unarchive restores the topic; refused when the name is unknown or the topic exists again
+        run("unarchive", "nope", "--as", "A1", ok=False)
+        run("create", "fin", "--as", "A1")
+        assert "exists" in run("unarchive", name, "--as", "A1", ok=False)
+        run("archive", "fin", "--name", "2026-10-23 - infra - fin again", "--as", "A1")
+        run("unarchive", name, "--as", "A1")
+        text = (root / "fin" / "TODO.md").read_text()
+        assert "Archived-from" not in text and "\n\n---\n" in text and f"## {today}: First" in text, text
+        assert not archived.exists()
+        assert (events()[-1]["kind"], events()[-1]["ref"]) == ("unarchive", "fin")
+        assert git("status", "--porcelain") == "?? stray.md\n"
+        # check reports an archived TODO without the head line
+        (root / "archive" / "loose").mkdir()
+        (root / "archive" / "loose" / "TODO.md").write_text("# loose\n\n---\n")
+        assert "archive/loose/TODO.md: no `Archived-from:`" in run("check", ok=False)
+        (root / "archive" / "loose" / "TODO.md").unlink()
+        (root / "archive" / "loose").rmdir()
 
         run("check")
     print("ok")

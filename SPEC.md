@@ -10,13 +10,15 @@ files by hand or through `atc`; each `atc` command that writes also commits what
 $TASKS_DIR/                 a git work tree; default /opt/workspace/state/tasks
   <topic>/TODO.md           one per long-lived topic
   atc/claims.log            who holds which entry
+  archive/<name>/TODO.md    finished topics, moved there by `atc archive` (see Archive)
   reviews/<date>/<name>/    agent output, by date and agent (a convention; atc does not read it)
 $ATC_STATE_DIR/             not in git; default /opt/workspace/state/atc
   cursors/<name>            `atc log --cursor` positions, one per consumer
   attention.json            pins, mutes and hides (see Attention)
 ```
 
-A topic is the name of its directory: `[A-Za-z0-9_.-]+`. Only `*/TODO.md` one level down is read.
+A topic is the name of its directory: `[A-Za-z0-9_.-]+`; `archive` is reserved. Only `*/TODO.md`
+one level down is read as a topic; `archive/*/TODO.md` only to resolve refs.
 
 The tree holds text: notes, reports, small patches and repro scripts. Generated or downloaded
 artifacts (build output, site bundles, fixtures, anything beyond a few MB) live outside it, in a
@@ -82,6 +84,7 @@ A ref names one log entry across all topics:
 
 A case-insensitive prefix of the title is enough if it matches exactly one entry of that topic
 and date; an exact title wins over prefixes. Refs appear in `blocked-by` and in the claims log.
+A ref into an archived topic still resolves, by the topic's old name, as closed.
 
 ## Claims
 
@@ -145,6 +148,8 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc hide TOPIC` | hides TOPIC with no end. |
 | `atc unmute TOPIC [--why TEXT] [--as NAME]` | ends a mute or hide; with `--why`, the view shows "unmuted by NAME: TEXT" for a day. |
 | `atc attention [--json]` | the live pin, mute and hide records, with their ends. |
+| `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
+| `atc unarchive NAME --as NAME` | moves it back to its topic. |
 
 `pin`, `mute`, `hide`, `unpin` and `unmute` take `--as NAME` for the `by` field; without it the
 record says `me`. They write `attention.json`, not the task notes, so they do not commit.
@@ -263,6 +268,28 @@ An event belongs to a topic by its ref (the tool kinds), or by the first path co
 file it touched (`commit`); a commit outside every topic counts for none. Nothing is stored: the
 score is computed again on each call, from `atc log`. Priority is not in the score; to keep a
 topic on top, pin it. The half-life and weights are first guesses, printed so they can be tuned.
+
+## Archive
+
+`atc archive TOPIC [--name NAME] --as NAME` moves a finished topic out of the task list:
+`git mv TOPIC "archive/NAME"` in the task-notes repo, committed like the other `atc` writes
+(subject `chore(tasks): archive <topic>`, event kind `archive`).
+
+- `NAME` is `<date> - <domain> - <title>`, the date being the archive date. Example:
+  `colmap-writes` → `archive/2026-10-23 - delta + unity catalog - colmap write support/`. Without
+  `--name`, at a terminal, `atc` asks, with `<today> - ? - <topic>` filled in to edit; without a
+  terminal it refuses. ATC gives the full name when it archives. Names contain spaces and `+`:
+  quote them in shell commands.
+- It refuses a topic with an open, blocked or claimed entry; a topic dir with uncommitted
+  changes or stray files (the move would commit them, or leave them behind); a `NAME` that is not
+  of that form, or that exists.
+- It writes `Archived-from: <topic>` into the TODO head, above `---`. An old
+  `<topic>/<date>: <title>` ref resolves into the archive, as closed, so `blocked-by` lines
+  elsewhere stay valid. `atc check` reports an `archive/*/TODO.md` without that line.
+- `atc` reads only `*/TODO.md` one level down as topics, so an archived topic drops out of
+  `ready`, `topics` and the ATC view by itself. `git log --follow` keeps its history.
+- `atc unarchive NAME --as NAME` moves it back to its `Archived-from` topic and removes the line.
+  It refuses if that topic exists again.
 
 ## Example
 
