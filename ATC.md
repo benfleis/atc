@@ -47,6 +47,27 @@ An agent session is turn-based, so ATC waits with a command that exits on news:
 The cursor keeps the place across turns and restarts, so no event is seen twice or missed. On the
 very first run, add `--now`: without it, a new cursor starts at the beginning of history.
 
+### Muted and hidden topics
+
+The owner mutes, hides and pins topics in the ATC view (`atc mute`, `hide`, `pin`; see
+[SPEC.md](SPEC.md#attention)). That is attention, not work: it changes what the view shows, not
+what ATC or agents do. ATC reads everything, muted topics too, and acts as it would without the
+mute. The automatic wake-up is deliberately narrow (only a new open `Kind: question` entry); the
+judgement calls belong to ATC:
+
+- **A P0 or a waiting agent in a muted topic.** When an entry there is raised to P0, or an agent
+  there finishes and waits for the owner, ATC decides: are there next steps that need the owner?
+  If yes, wake the topic: `atc unmute TOPIC --why TEXT --as ATC` (the view flashes "unmuted by
+  ATC: TEXT"), or file a `Kind: question` entry, which wakes it by itself. If no, leave the mute
+  and hand out the next step.
+- **"Done, your move" is a question.** An agent that needs the owner ("your turn: open the PR")
+  files a `Kind: question` entry; that is the normal route, and it wakes the topic.
+- **Archive is a question, not a timer.** A topic with every entry closed and no events for 14
+  days: ATC files a `Kind: question` in `atc/` ("archive TOPIC as NAME?"), not in the topic
+  itself, which would move it. On yes, ATC runs `atc archive TOPIC --name '<date> - <domain> -
+  <title>' --as ATC`, with the full name; `atc` only asks for it at a terminal.
+- **ATC does not pin, mute or hide.** Those are the owner's.
+
 ## Naming
 
 Give each agent a short name for its task, upper case with dashes: `LOGIN-FIX`,
