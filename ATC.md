@@ -149,6 +149,12 @@ herdr agent prompt NAME "..."
 **Replay.** Text sent with `herdr agent prompt` shows as plain user input in Claude Code; its own
 replies render as Markdown.
 
-**Suspend.** `ctrl+z` in an iso-claude pane suspends Claude inside the container, and the host
-shell's `fg` cannot reach it. Find the pid with `docker exec iso-claude ps -eo pid,args`, then
-`docker exec --user "$(id -u):$(id -g)" iso-claude kill -CONT <pid>`.
+**Suspend.** `ctrl+z` in an iso pane suspends the agent inside the container, and the host
+shell's `fg` cannot reach it. Find the pid with `docker top iso-agent -eo pid,args` (the container
+was `iso-claude` before 2026-10-28), then
+`docker exec --user "$(id -u):$(id -g)" iso-agent kill -CONT <pid>`.
+
+**iso-pi (since 2026-10-28).** The same container also runs pi and Codex: `iso-pi [--session-id NAME]`,
+`iso-codex`, with `exec -a pi` / `exec -a codex` so herdr detects them. pi state lives in
+`state/iso-pi`, Codex in `state/iso-codex`; sandboxed pi loads only pi-nav. A Claude session does not
+move to pi: start a fresh `iso-pi --session-id NAME` from its handoff file.
