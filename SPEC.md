@@ -62,6 +62,17 @@ Status: <status>
   it is the one thing that wakes a muted topic (see [Attention](#attention)). Other fields (e.g.
   `Parent:`) are the view's; `atc` keeps them but reads only `Kind:`.
 - `## ` lines are entry headings only after `---`; use `###` or lower inside an entry.
+- A `Kind: question` entry lists its options as `- [n] text` lines, one per option (`- [3]
+  other…` for free text); the view answers by number. Options written inline in prose ("a, or b")
+  cannot be picked.
+
+### Text
+
+Write prose at most 79 columns wide (`WIDTH` in the tool): smaller diffs, and the files read
+well raw. Code blocks, indented code, tables and lines that are one long token (a URL, a path)
+are exempt. The ATC view reflows text to its own width, so a paragraph may be wrapped anywhere
+within the limit. `atc note` and `atc append` wrap the text they are given (paragraphs and list
+items rewrapped, code and tables kept); for text edited by hand, `atc check` reports what is over.
 
 ### Status
 
@@ -131,14 +142,14 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | command | does |
 | --- | --- |
 | `atc ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
-| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. |
+| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. Also prints `style:` lines, which do not change the exit status: per TODO file, how many prose lines are over 79 columns, and each open question without `- [n]` options. |
 | `atc claim REF --as NAME` | claims an entry. Do this before you start on it. |
 | `atc release REF --as NAME` | gives a claim back. |
 | `atc done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
 | `atc drop REF WHY... --as NAME` | sets `Status: dropped WHY`. |
 | `atc block REF REF2... --as NAME` | sets `Status: blocked-by REF2; ...`, with the full refs. |
-| `atc note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
-| `atc append REF [TEXT...] --as NAME` | adds one line, `- <YYYY-MM-DD HH:MM>Z TEXT` (UTC), at the end of the entry's body; TEXT from the arguments, else stdin (later lines indented two spaces). Open and closed entries both take it; an archived one does not. For the record of an exchange on the entry, e.g. what the owner said and where it went. |
+| `atc note TOPIC TITLE [--status S] --as NAME` | appends `## <today>: TITLE`, `Status: S` (default `open`) and a body from stdin, wrapped at 79 columns (see [Text](#text)), to `TOPIC/TODO.md`. Refuses a title that exists for today. Use `</dev/null` for no body. |
+| `atc append REF [TEXT...] --as NAME` | adds one line, `- <YYYY-MM-DD HH:MM>Z TEXT` (UTC), at the end of the entry's body; TEXT from the arguments, else stdin, wrapped at 79 columns with later lines indented two spaces. Open and closed entries both take it; an archived one does not. For the record of an exchange on the entry, e.g. what the owner said and where it went. |
 | `atc create TOPIC --as NAME` | makes `TOPIC/` and a `TODO.md` with a title, an empty priority list and the `---` line. Refuses a topic that has one. |
 | `atc commit PATH... -m MSG --as NAME` | `git add` and commit only these paths, with the `Agent:` trailer. Refuses the whole tree (`.`), paths outside it and option-like paths; takes paths literally (no globs); retries while another process holds the index lock. |
 | `atc log [--cursor NAME] [--now] [--wait \| --follow] [--json \| --brief]` | prints events; see below. |

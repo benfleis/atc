@@ -107,6 +107,16 @@ def main():
         today = time.strftime("%Y-%m-%d")
         assert f"## {today}: Runner quota\n\nStatus: open\n\nAsk for 20 more.\n" in (root / "ops/TODO.md").read_text()
         run("note", "ops", "Runner quota", "--as", "A1", ok=False)
+        # note wraps prose at 79 columns, list items with a hanging indent; check reports style
+        long = "word " * 30
+        run("note", "ops", "Wrapped", "--as", "A1", stdin=f"{long}\nmore\n- [1] {long}\n")
+        body = (root / "ops/TODO.md").read_text().split(f"## {today}: Wrapped")[1]
+        assert max(len(x) for x in body.splitlines()) <= 79, body
+        assert "\n      word" in body and "- [1] word" in body, body
+        (root / "ops/TODO.md").write_text((root / "ops/TODO.md").read_text() + "\n" + "x " * 50 + "\n")
+        out = run("check")
+        assert "style: ops/TODO.md: 1 lines over 79 columns" in out, out
+        git("checkout", "--", "ops/TODO.md")
         run("block", "web/2026-10-15: Move CI", "ops/2026-10-14: New runner", "--as", "A1")
         assert "Status: blocked-by ops/2026-10-14: New runner pool\n" in (root / "web/TODO.md").read_text()
         run("done", "web/2026-10-12: Login", "fixed", "in", "abc123", "--as", "A1")
@@ -139,12 +149,13 @@ def main():
             "web/2026-10-12: Login",
             "--as",
             "ATC",
-            stdin="A1: done\nsecond line\n",
+            stdin="A1: done, and a long second sentence that runs past the seventy-nine columns\nof the rule\n\n```\nkept   as is, however long the code line is, it is not wrapped at all\n```\n",
             extra={"ATC_NOW": "2026-10-23T13:06:00Z"},
         )
         assert (
             "Status: done fixed in abc123\n\n- 2026-10-23 13:05Z me → A1: retry it\n"
-            "- 2026-10-23 13:06Z A1: done\n  second line\n\n## 2026-10-15: Move CI"
+            "- 2026-10-23 13:06Z A1: done, and a long second sentence that runs past the\n"
+            "  seventy-nine columns of the rule\n\n  ```\n  kept   as is, however long the code line is, it is not wrapped at all\n  ```\n\n## 2026-10-15: Move CI"
         ) in (root / "web/TODO.md").read_text(), (root / "web/TODO.md").read_text()
         ev = events()[-1]
         assert (ev["agent"], ev["kind"], ev["ref"]) == (
@@ -156,14 +167,14 @@ def main():
         run("append", "web/2026-10-99: Nope", "x", "--as", "ATC", ok=False)
         run(
             "append",
-            f"ops/{today}: Runner quota",
+            f"ops/{today}: Wrapped",
             "last",
             "entry",
             "--as",
             "ATC",
             extra={"ATC_NOW": "2026-10-23T13:07:00Z"},
         )
-        assert (root / "ops/TODO.md").read_text().endswith("Ask for 20 more.\n\n- 2026-10-23 13:07Z last entry\n")
+        assert (root / "ops/TODO.md").read_text().endswith("word\n\n- 2026-10-23 13:07Z last entry\n")
         run("check")
 
         # commit: paths only
@@ -201,6 +212,7 @@ def main():
             "commit",
             "claim",
             "note",
+            "note",
             "block",
             "done",
             "append",
@@ -213,7 +225,7 @@ def main():
         ], kinds
 
         # cursor: everything once, then nothing; it lives under ATC_STATE_DIR
-        assert len(run("log", "--cursor", "atc").splitlines()) == 12
+        assert len(run("log", "--cursor", "atc").splitlines()) == 13
         assert run("log", "--cursor", "atc") == ""
         cursor = Path(tmp) / "atc-state" / "cursors" / "atc"
         assert cursor.read_text().strip() == git("rev-parse", "HEAD").strip()

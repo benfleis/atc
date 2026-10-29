@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import time
 import zoneinfo
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,7 @@ PIN_DAYS = {"1d": 1, "3d": 3, "7d": 7}
 MUTE_HOURS = {"8h": 8, "1d": 24, "3d": 72, "7d": 168}
 WOKEN_HOURS = 24
 BANDS = ("pinned", "normal", "muted", "hidden")
+WIDTH = 79  # prose in the task notes; code, tables and long unbreakable tokens are exempt
 
 HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?|undated): (.+?)\s*$")
 PRIO = re.compile(r"^\*\*P(\d)\*\*")
@@ -382,6 +384,62 @@ def cmd_status(args):
         commit([path, CLAIMS], f"chore(tasks): {kind} {e.ref}", agent)
 
 
+LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)])(\s+(?:\[[ xX\d]+\]\s+)?)")
+FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def wrap_text(text, width=WIDTH):
+    """Prose and list items wrapped at `width` (list items with a hanging indent); fenced or
+    indented code, tables, headings and blank lines kept as written. Lines of one paragraph are
+    joined first, so text hard-wrapped at another width comes out even."""
+    out, para, fence = [], None, False
+
+    def flush():
+        nonlocal para
+        if para:
+            lead, hang, words = para
+            out.extend(
+                textwrap.wrap(
+                    words,
+                    width,
+                    initial_indent=lead,
+                    subsequent_indent=hang,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                or [lead.rstrip()]
+            )
+        para = None
+
+    for line in text.splitlines():
+        line = line.rstrip()
+        if fence or FENCE.match(line):
+            flush()
+            out.append(line)
+            if FENCE.match(line):
+                fence = not fence
+        elif not line.strip():
+            flush()
+            out.append("")
+        elif (
+            (line.startswith(("    ", "\t")) and para is None)
+            or line.lstrip().startswith("|")
+            or re.match(r"^#{1,6}\s", line)
+        ):
+            flush()
+            out.append(line)
+        elif m := LIST_ITEM.match(line):
+            flush()
+            lead = line[: m.end()]
+            para = (lead, " " * len(lead), line[m.end() :].strip())
+        elif para:
+            para = (para[0], para[1], para[2] + " " + line.strip())
+        else:
+            para = ("", "", line.strip())
+    flush()
+    return "\n".join(out)
+
+
 def cmd_note(args):
     agent = agent_name(args)
     require_repo()
@@ -406,7 +464,7 @@ def cmd_note(args):
     date = datetime.now().date().isoformat()
     if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
         sys.exit(f"atc: {args.topic}/{date}: {title} exists")
-    body = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    body = "" if sys.stdin.isatty() else wrap_text(sys.stdin.read().strip())
     entry = f"## {date}: {title}\n\nStatus: {args.status}\n" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
     commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
@@ -434,7 +492,10 @@ def cmd_append(args):
     while end > fresh.line and not lines[end - 1].strip():
         end -= 1
     stamp = now().strftime("%Y-%m-%d %H:%MZ")
-    first, *rest = text.splitlines()
+    # `- <stamp> ` then the text, wrapped so its lines hang under the text.
+    first, *rest = wrap_text(f"- {stamp} {text}").splitlines()
+    first = first[len(f"- {stamp} ") :]
+    rest = [r.removeprefix("  ") for r in rest]
     new = [f"- {stamp} {first}\n", *(f"  {r}\n" if r.strip() else "\n" for r in rest)]
     prev = lines[end - 1] if end else ""
     if not prev.endswith("\n"):
@@ -878,7 +939,41 @@ def cmd_check(_):
     for path in sorted(ARCHIVE.glob("*/TODO.md")):
         if parse(path)[2] is None:
             report(f"{path.relative_to(ROOT)}: no `Archived-from:` line above `---`")
+    # Style: reported, not counted (the older text predates the rules).
+    for path in sorted(ROOT.glob("*/TODO.md")):
+        long = long_lines(path.read_text())
+        if long:
+            print(f"style: {path.relative_to(ROOT)}: {len(long)} lines over {WIDTH} columns (first at line {long[0]})")
+    for e in entries:
+        if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
+            print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
     sys.exit(1 if bad else 0)
+
+
+def long_lines(text):
+    """Line numbers of prose lines wider than WIDTH: code, tables and unbreakable lines exempt."""
+    out, fence = [], False
+    for n, line in enumerate(text.splitlines(), 1):
+        if FENCE.match(line):
+            fence = not fence
+            continue
+        if fence or line.startswith(("    ", "\t")) or line.lstrip().startswith("|") or len(line) <= WIDTH:
+            continue
+        if " " not in line.strip():
+            continue  # one long token (a URL, a path)
+        out.append(n)
+    return out
+
+
+def question_options(e):
+    path = ROOT / e.topic / "TODO.md"
+    lines = path.read_text().splitlines()[e.line :]
+    body = []
+    for line in lines:
+        if HEADING.match(line):
+            break
+        body.append(line)
+    return [x for x in body if re.match(r"^\s*[-*]\s*\[\d+\]\s+", x)]
 
 
 def main():
