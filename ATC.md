@@ -109,7 +109,9 @@ When an agent is done and its output is in files:
 1. Ask it to exit.
 2. Close the pane or tab only if ATC created it. Leave the user's own tabs alone.
 
-A reaped agent can still be resumed by name.
+A reaped agent can still be resumed by name. Reviewers and other one-shot agents are reaped as soon
+as their report is committed, without asking: copy any repro they left in their worktree next to the
+report first, then remove their worktrees.
 
 ## Respawn after a stop
 
