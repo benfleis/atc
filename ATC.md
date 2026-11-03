@@ -26,6 +26,8 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   generated trees go to the scratch area (here `src/scratchpad/<topic>/`), with a pointer from
   the report. This applies to the prompts ATC writes as much as to agents: name the scratch path
   when a task will download or generate something large.
+- **`config/dotfiles` is the owner's.** No agent and not ATC commits there: propose the change
+  (a diff or the exact file content) and he commits it.
 - **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 
