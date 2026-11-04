@@ -25,6 +25,7 @@
   atc archive TOPIC [--name NAME] --as NAME
                                      move a finished topic to archive/NAME; asks for NAME at a terminal
   atc unarchive NAME --as NAME       move it back
+  atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -976,6 +977,115 @@ def question_options(e):
     return [x for x in body if re.match(r"^\s*[-*]\s*\[\d+\]\s+", x)]
 
 
+# --- herdr spaces (prototype; design: atc/spaces-design.md) --------------------------------------
+
+SPACES = (
+    STATE_DIR / "spaces.json"
+)  # {"groups": {"CTAS": ["delta-ctas", "uc-ctas"]}, "agents": {"kernel-ctas-op": "CTAS"}}
+HOME_SPACE = "ATC"  # the workspace ATC and the owner's own tabs live in
+
+
+def herdr_json(*args):
+    exe = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    p = subprocess.run([exe, *args], capture_output=True, text=True, check=False)
+    if p.returncode:
+        sys.exit(f"atc: herdr {' '.join(args)} failed: {(p.stderr or p.stdout).strip()}")
+    return json.loads(p.stdout)["result"]
+
+
+def space_plan():
+    """Each live herdr tab -> the space (workspace label) it belongs in, with the reason."""
+    try:
+        cfg = json.loads(SPACES.read_text())
+    except FileNotFoundError:
+        cfg = {}
+    groups = cfg.get("groups") or {}
+    of_topic = {t: g for g, ts in groups.items() for t in ts}
+    agent_space = {k.lower(): v for k, v in (cfg.get("agents") or {}).items()}
+    rows = {r["topic"]: r for r in topic_rows()}
+
+    def space_for(topic):
+        """A topic's space: its group; a pinned topic outside any group gets its own; else home."""
+        if topic in of_topic:
+            return of_topic[topic]
+        if topic in rows and rows[topic]["band"] == "pinned":
+            return topic
+        return HOME_SPACE
+
+    claimed = {}
+    for ref, (agent, _) in read_claims().items():
+        m = REF.match(ref)
+        if m:
+            claimed.setdefault(agent.lower(), m[1])
+    workspaces = herdr_json("workspace", "list")["workspaces"]
+    agents = herdr_json("agent", "list")["agents"]
+    by_tab = {}
+    for a in agents:
+        by_tab.setdefault(a.get("tab_id"), []).append(a)
+    plan = []
+    for ws in workspaces:
+        for t in herdr_json("tab", "list", "--workspace", ws["workspace_id"])["tabs"]:
+            label, names = t.get("label") or "", [a.get("name") for a in by_tab.get(t["tab_id"], []) if a.get("name")]
+            target, why = HOME_SPACE, "no claim, no topic tab label: stays home"
+            for n in names:
+                if n.lower() in agent_space:
+                    target, why = agent_space[n.lower()], f"spaces.json agents: {n}"
+                    break
+                if n.lower() in claimed:
+                    target, why = space_for(claimed[n.lower()]), f"{n} claims in {claimed[n.lower()]}"
+                    break
+            else:
+                # The tab label names a topic, or starts with one (`delta-neo-gaps` -> delta-neo).
+                hit = label if label in rows or label in of_topic else None
+                hit = hit or max((t for t in [*rows, *of_topic] if label.startswith(t + "-")), key=len, default=None)
+                if hit:
+                    target, why = space_for(hit), f"tab label {'=' if hit == label else 'starts with'} topic {hit}"
+            if label == HOME_SPACE or ws.get("label") != HOME_SPACE and target == HOME_SPACE:
+                target, why = ws.get("label"), "home tab / not ATC's to move"
+            plan.append({"workspace": ws, "tab": t, "agents": names, "target": target, "why": why})
+    return plan, workspaces, groups, rows
+
+
+def cmd_spaces(args):
+    if not args.dry_run:
+        sys.exit("atc: only `atc spaces sync --dry-run` exists so far (the design is open: atc/spaces-design.md)")
+    plan, workspaces, groups, rows = space_plan()
+    have = {w.get("label"): w["workspace_id"] for w in workspaces}
+    want = sorted(
+        {p["target"] for p in plan}
+        | {t for t, r in rows.items() if r["band"] == "pinned" and t not in {x for g in groups.values() for x in g}}
+        | set(groups)
+    )
+    print("spaces (herdr workspaces), in order:")
+    order = [HOME_SPACE] + [w for w in want if w != HOME_SPACE]
+    for w in order:
+        state = f"exists {have[w]}" if w in have else "create: herdr workspace create --label " + w + " --no-focus"
+        print(f"  {w:<16} {state}")
+    print("moves:")
+    n = 0
+    for p in plan:
+        cur = p["workspace"].get("label")
+        if p["target"] == cur:
+            continue
+        n += 1
+        tid, label = p["tab"]["tab_id"], p["tab"].get("label") or "?"
+        dest = have.get(p["target"], f"<{p['target']}>")
+        print(f"  tab {tid} {label!r} [{', '.join(p['agents']) or 'no agent'}] {cur} -> {p['target']}  ({p['why']})")
+        panes = [
+            x
+            for x in herdr_json("pane", "list", "--workspace", p["workspace"]["workspace_id"])["panes"]
+            if x.get("tab_id") == tid
+        ]
+        for i, pane in enumerate(panes):
+            how = f"--workspace {dest} --new-tab" if i == 0 else "--tab <the new tab> --split right"
+            print(f"      herdr pane move {pane['pane_id']} {how}")
+    print("stays:")
+    for p in plan:
+        if p["target"] == p["workspace"].get("label"):
+            print(f"  tab {p['tab']['tab_id']} {p['tab'].get('label')!r} in {p['target']}  ({p['why']})")
+    print(f"{n} tab moves; nothing was changed (dry run)")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="atc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1030,6 +1140,9 @@ def main():
         "--name", help="'<date> - <domain> - <title>'; asked for at a terminal"
     )
     writer("unarchive", ("name", {}))
+    sp = sub.add_parser("spaces")
+    sp.add_argument("action", choices=["sync"])
+    sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
     args = ap.parse_args()
     if args.cmd == "ready":
         cmd_ready(args)
@@ -1059,6 +1172,8 @@ def main():
         cmd_archive(args)
     elif args.cmd == "unarchive":
         cmd_unarchive(args)
+    elif args.cmd == "spaces":
+        cmd_spaces(args)
     else:
         cmd_attention(args)
 
