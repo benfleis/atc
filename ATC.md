@@ -96,6 +96,21 @@ ATC itself always runs `atc` with `--as ATC` (or `TASKS_AGENT=ATC`), so its comm
 Do not give a sandboxed agent access to the multiplexer's control socket: with it, the agent
 could run any command in a host pane.
 
+### Spaces (experiment, since 2026-11-05)
+
+The multiplexer's workspaces ("spaces") group the tabs of one thread, so the owner finds a
+thread's agents and events in one place; the task notes and the ATC view stay as they are.
+
+- Spawn an agent into the space of its thread (`herdr tab create --workspace <id>`); the home
+  space holds ATC, the owner's own tabs and agents without a thread.
+- **Suggest a new space, unasked,** when a thread will outlive one agent or the owner wants to
+  keep it moving at lower priority (e.g. a fix that grew from a question in another topic and is
+  filed elsewhere). Say why and which tabs would move; create it on the owner's yes.
+- Move tabs between spaces only on the owner's word (`herdr pane move <pane> --workspace <id>
+  --new-tab`, then rename the tab); agents keep their names, so prompts still reach them.
+- Standing spaces: `triage-AZ`, `triage-DELTA`, `triage-UC` (one triage agent each: incoming
+  issues and contributed PRs, and the discussion of their reviews).
+
 ## Replay into a tab
 
 Text that ATC types into another agent's pane shows there as user input, which the agent's UI
