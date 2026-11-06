@@ -34,6 +34,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
   replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
   GitHub-facing text keeps GitHub's syntax (`Fixes #414`).
+- **Every PR description gets a Codex tightening pass** after the last code change and before
+  the owner pushes (astra, effort high; rule in `config/agents/AGENTS.md`). Name it in every
+  fix-agent prompt; a review's PR-description feedback feeds that pass.
 
 ## The wake loop
 
