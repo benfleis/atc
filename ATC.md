@@ -30,6 +30,10 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   (a diff or the exact file content) and he commits it.
 - **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
+- **Name PRs, issues and branches with context.** Never a bare `#151`: write
+  `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
+  replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
+  GitHub-facing text keeps GitHub's syntax (`Fixes #414`).
 
 ## The wake loop
 
