@@ -65,6 +65,8 @@ Status: <status>
 - A `Kind: question` entry lists its options as `- [n] text` lines, one per option (`- [3]
   other…` for free text); the view answers by number. Options written inline in prose ("a, or b")
   cannot be picked.
+- A question that stops work names it in a `Blocks: <what>` field (e.g. `Blocks: merge
+  delta#418-nested-interval-abort`); the view shows it (⛔), puts it first and jumps to it (`]b`).
 
 ### Text
 
