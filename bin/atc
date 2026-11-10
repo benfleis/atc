@@ -26,6 +26,7 @@
                                      move a finished topic to archive/NAME; asks for NAME at a terminal
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
+  atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -1086,6 +1087,150 @@ def cmd_spaces(args):
     print(f"{n} tab moves; nothing was changed (dry run)")
 
 
+# --- branches: open PRs vs local push branches and worktrees (AGENTS.md "Branches and worktrees") ---
+
+SRC = Path(os.environ.get("ATC_SRC", "/opt/workspace/src/d"))
+
+
+def git_in(repo, *args):
+    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def gh_owner_repo(url):
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url or "")
+    return (m[1], m[2]) if m else (None, None)
+
+
+def slug(repo, n, title):
+    words = re.findall(r"[a-z0-9]+", title.lower())[:5]
+    return f"{repo}#{n}-{'-'.join(words)}"
+
+
+def worktrees(repo):
+    """branch -> worktree path, from `git worktree list --porcelain`."""
+    out, cur = {}, None
+    for line in (git_in(repo, "worktree", "list", "--porcelain") or "").splitlines():
+        if line.startswith("worktree "):
+            cur = line[9:]
+        elif line.startswith("branch refs/heads/") and cur:
+            out[line[18:]] = cur
+    return out
+
+
+def relation(repo, local, remote):
+    """equal / ahead N / behind N / diverged N/M vs the PR's GitHub head; ? if that sha is not fetched."""
+    if local == remote:
+        return "equal"
+    if git_in(repo, "cat-file", "-e", f"{remote}^{{commit}}") is None:
+        return "? (gh head not fetched)"
+    a = git_in(repo, "rev-list", "--count", f"{remote}..{local}")
+    b = git_in(repo, "rev-list", "--count", f"{local}..{remote}")
+    a, b = int(a or 0), int(b or 0)
+    return f"ahead {a}" if a and not b else f"behind {b}" if b and not a else f"diverged {a}/{b}"
+
+
+def branch_rows(repo):
+    """One row per open PR of ours (by us, or from our fork, or with a local head-named branch), then scratch."""
+    name = repo.name
+    _, me = None, gh_owner_repo(git_in(repo, "remote", "get-url", "origin"))[0]
+    up_owner, up_repo = gh_owner_repo(
+        git_in(repo, "remote", "get-url", "upstream") or git_in(repo, "remote", "get-url", "origin")
+    )
+    gh = os.environ.get("ATC_GH", "gh")
+    fields = "number,headRefName,headRefOid,headRepositoryOwner,isDraft,title,author,baseRefName"
+    p = subprocess.run(
+        [gh, "pr", "list", "-R", f"{up_owner}/{up_repo}", "--state", "open", "--limit", "200", "--json", fields],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prs = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else []
+    wts = worktrees(repo)
+    remote = "upstream" if git_in(repo, "remote", "get-url", "upstream") else "origin"
+    rows, used = [], set()
+    for pr in sorted(prs, key=lambda x: x["number"]):
+        head, owner = pr["headRefName"], (pr.get("headRepositoryOwner") or {}).get("login", "")
+        author = (pr.get("author") or {}).get("login", "")
+        local = git_in(repo, "rev-parse", "-q", "--verify", f"refs/heads/{head}")
+        if not (local or me in (owner, author)):
+            continue
+        used.add(head)
+        wt = wts.get(head)
+        want = [f"local/{head}", f"local/{head}--pr{pr['number']}"]
+        dirty = len((git_in(wt, "status", "--porcelain") or "").splitlines()) if wt else None
+        base = pr.get("baseRefName") or "main"
+        behind = git_in(repo, "rev-list", "--count", f"{local}..{remote}/{base}") if local else None
+        rows.append(
+            {
+                "repo": name,
+                "kind": "pr",
+                "pr": pr["number"],
+                "slug": slug(name, pr["number"], pr["title"]),
+                "draft": pr.get("isDraft", False),
+                "head": f"{owner}:{head}",
+                "gh_sha": pr["headRefOid"][:7],
+                "branch": head if local else None,
+                "local_sha": local[:7] if local else None,
+                "worktree": str(Path(wt).relative_to(repo)) if wt and wt.startswith(str(repo) + "/") else wt,
+                "convention": bool(wt) and any(wt == str(repo / w) for w in want),
+                "vs_github": relation(repo, local, pr["headRefOid"]) if local else "MISSING",
+                "dirty": dirty,
+                "base": base,
+                "behind_base": int(behind) if behind else 0,
+            }
+        )
+    for br, wt in sorted(wts.items()):
+        if br in used or wt == str(repo):
+            continue
+        kind = "scratch" if br.startswith(("stack/", "tmp/")) else "no-pr"
+        rows.append(
+            {
+                "repo": name,
+                "kind": kind,
+                "branch": br,
+                "worktree": str(Path(wt).relative_to(repo)) if wt.startswith(str(repo) + "/") else wt,
+                "local_sha": (git_in(repo, "rev-parse", "--short", br) or ""),
+            }
+        )
+    return rows
+
+
+def cmd_branches(args):
+    repos = (
+        [SRC / r for r in args.repos]
+        if args.repos
+        else sorted(d for d in SRC.iterdir() if (d / "local").is_dir() and (d / ".git").exists())
+    )
+    rows = [r for repo in repos for r in branch_rows(repo)]
+    if args.json:
+        for r in rows:
+            print(json.dumps(r))
+        return
+    for repo in repos:
+        mine = [r for r in rows if r["repo"] == repo.name]
+        print(f"{repo.name}  ({repo})")
+        for r in [x for x in mine if x["kind"] == "pr"]:
+            flag = "" if r["convention"] else "  (worktree not at local/<branch>[--prN])" if r["worktree"] else ""
+            state = (
+                r["vs_github"]
+                + (f", {r['dirty']} dirty" if r["dirty"] else "")
+                + (f", {r['behind_base']} behind {r['base']}" if r["behind_base"] else "")
+            )
+            print(f"  {r['slug'][:44]:<44} {'draft ' if r['draft'] else ''}{r['head']} @ {r['gh_sha']}"[:100])
+            where = (
+                f"{r['branch']} @ {r['local_sha']} in {r['worktree'] or 'no worktree'}"
+                if r["branch"]
+                else "no local branch"
+            )
+            print(f"      local: {where}  [{state}]{flag}"[:100])
+        other = [x for x in mine if x["kind"] != "pr"]
+        if other:
+            print("  not tied to an open PR:")
+            for r in other:
+                print(f"      {r['kind']:<8} {r['branch']} @ {r['local_sha']} in {r['worktree']}"[:100])
+
+
 def main():
     ap = argparse.ArgumentParser(prog="atc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1140,6 +1285,9 @@ def main():
         "--name", help="'<date> - <domain> - <title>'; asked for at a terminal"
     )
     writer("unarchive", ("name", {}))
+    bp = sub.add_parser("branches")
+    bp.add_argument("repos", nargs="*", metavar="REPO", help=f"short names under {SRC} (default: those with local/)")
+    bp.add_argument("--json", action="store_true")
     sp = sub.add_parser("spaces")
     sp.add_argument("action", choices=["sync"])
     sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
@@ -1172,6 +1320,8 @@ def main():
         cmd_archive(args)
     elif args.cmd == "unarchive":
         cmd_unarchive(args)
+    elif args.cmd == "branches":
+        cmd_branches(args)
     elif args.cmd == "spaces":
         cmd_spaces(args)
     else:

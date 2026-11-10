@@ -479,6 +479,84 @@ def main():
         (root / "archive" / "loose").rmdir()
 
         run("check")
+
+        # branches: open PRs vs local push branches and worktrees, from git and a (fake) gh
+        src = Path(tmp) / "src"
+        repo = src / "web"
+        (repo / "local").mkdir(parents=True)
+        g = lambda *a: subprocess.run(
+            ["git", "-C", str(repo), *a], env=env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        g("init", "-q", "-b", "main")
+        g("commit", "-q", "--allow-empty", "-m", "base")
+        g("remote", "add", "origin", "https://github.com/me-fork/web.git")
+        g("remote", "add", "upstream", "https://github.com/org/web.git")
+        g("update-ref", "refs/remotes/upstream/main", "HEAD")
+        g("branch", "feat/x")
+        g("worktree", "add", "-q", str(repo / "local/feat/x--pr7"), "feat/x")
+        (repo / "local/feat/x--pr7/dirty.txt").write_text("x\n")
+        g("-C", str(repo / "local/feat/x--pr7"), "commit", "-q", "--allow-empty", "-m", "local work")
+        g("commit", "-q", "--allow-empty", "-m", "main moves")
+        g("update-ref", "refs/remotes/upstream/main", "HEAD")
+        g("branch", "stack/y")
+        g("worktree", "add", "-q", str(repo / "local/y"), "stack/y")
+        gh_head = g("rev-parse", "feat/x~1")
+        fake = Path(tmp) / "gh"
+        prs = [
+            {
+                "number": 7,
+                "headRefName": "feat/x",
+                "headRefOid": gh_head,
+                "headRepositoryOwner": {"login": "me-fork"},
+                "isDraft": False,
+                "title": "Add the X thing",
+                "author": {"login": "me-fork"},
+                "baseRefName": "main",
+            },
+            {
+                "number": 8,
+                "headRefName": "feat/z",
+                "headRefOid": "0" * 40,
+                "headRepositoryOwner": {"login": "me-fork"},
+                "isDraft": True,
+                "title": "Zed",
+                "author": {"login": "me-fork"},
+                "baseRefName": "main",
+            },
+            {
+                "number": 9,
+                "headRefName": "other",
+                "headRefOid": "1" * 40,
+                "headRepositoryOwner": {"login": "someone"},
+                "isDraft": False,
+                "title": "Not ours",
+                "author": {"login": "someone"},
+                "baseRefName": "main",
+            },
+        ]
+        fake.write_text("#!/bin/sh\ncat <<'JSON'\n" + json.dumps(prs) + "\nJSON\n")
+        fake.chmod(0o755)
+        benv = {"ATC_SRC": str(src), "ATC_GH": str(fake)}
+        rows = [json.loads(x) for x in run("branches", "--json", extra=benv).splitlines()]
+        pr7 = next(r for r in rows if r.get("pr") == 7)
+        assert (pr7["slug"], pr7["branch"], pr7["worktree"], pr7["convention"]) == (
+            "web#7-add-the-x-thing",
+            "feat/x",
+            "local/feat/x--pr7",
+            True,
+        ), pr7
+        assert (pr7["vs_github"], pr7["dirty"], pr7["behind_base"]) == ("ahead 1", 1, 1), pr7
+        pr8 = next(r for r in rows if r.get("pr") == 8)
+        assert pr8["vs_github"] == "MISSING" and pr8["draft"], pr8
+        assert not any(r.get("pr") == 9 for r in rows), "a PR that is not ours, with no local branch"
+        assert {"kind": "scratch", "branch": "stack/y"}.items() <= next(
+            r for r in rows if r.get("branch") == "stack/y"
+        ).items()
+        out = run("branches", "web", extra=benv)
+        assert (
+            "web#7-add-the-x-thing" in out and "[ahead 1, 1 dirty, 1 behind main]" in out and "no local branch" in out
+        ), out
+        assert max(len(x) for x in out.splitlines()) <= 100, out
     print("ok")
 
 
