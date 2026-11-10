@@ -1148,11 +1148,18 @@ def branch_rows(repo):
     prs = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else []
     wts = worktrees(repo)
     remote = "upstream" if git_in(repo, "remote", "get-url", "upstream") else "origin"
+    # One for-each-ref instead of a rev-parse per PR (duckdb has hundreds of open PRs).
+    heads = dict(
+        line.split(" ", 1)[::-1]
+        for line in (
+            git_in(repo, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads") or ""
+        ).splitlines()
+    )
     rows, used = [], set()
     for pr in sorted(prs, key=lambda x: x["number"]):
         head, owner = pr["headRefName"], (pr.get("headRepositoryOwner") or {}).get("login", "")
         author = (pr.get("author") or {}).get("login", "")
-        local = git_in(repo, "rev-parse", "-q", "--verify", f"refs/heads/{head}")
+        local = heads.get(head)
         if not (local or me in (owner, author)):
             continue
         used.add(head)
@@ -1211,19 +1218,17 @@ def cmd_branches(args):
         mine = [r for r in rows if r["repo"] == repo.name]
         print(f"{repo.name}  ({repo})")
         for r in [x for x in mine if x["kind"] == "pr"]:
-            flag = "" if r["convention"] else "  (worktree not at local/<branch>[--prN])" if r["worktree"] else ""
-            state = (
-                r["vs_github"]
-                + (f", {r['dirty']} dirty" if r["dirty"] else "")
-                + (f", {r['behind_base']} behind {r['base']}" if r["behind_base"] else "")
-            )
-            print(f"  {r['slug'][:44]:<44} {'draft ' if r['draft'] else ''}{r['head']} @ {r['gh_sha']}"[:100])
-            where = (
-                f"{r['branch']} @ {r['local_sha']} in {r['worktree'] or 'no worktree'}"
-                if r["branch"]
-                else "no local branch"
-            )
-            print(f"      local: {where}  [{state}]{flag}"[:100])
+            state = r["vs_github"] + (f", {r['dirty']} dirty" if r["dirty"] else "")
+            state += f", {r['behind_base']} behind {r['base']}" if r["behind_base"] else ""
+            if r["worktree"] and not r["convention"]:
+                state += ", off-convention path"
+            draft = "draft " if r["draft"] else ""
+            print(f"  {r['slug'][:44]:<44} {draft}{r['head']} @ {r['gh_sha']}"[:100])
+            if r["branch"]:
+                where = f"{r['branch']} @ {r['local_sha']} in {r['worktree'] or 'no worktree'}"
+            else:
+                where = "no local branch"
+            print(f"      [{state}] {where}"[:100])
         other = [x for x in mine if x["kind"] != "pr"]
         if other:
             print("  not tied to an open PR:")
