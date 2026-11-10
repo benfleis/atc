@@ -34,6 +34,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
   replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
   GitHub-facing text keeps GitHub's syntax (`Fixes #414`).
+- **One push source per PR** (rule in `config/agents/AGENTS.md`, "Branches and worktrees for PRs"): the
+  PR's head-named branch in `src/d/<repo>/local/<branch>[--pr<N>]`; scratch stacks are reset into it before
+  hand-off; `atc branches` shows the state.
 - **Git actions name the slug, the branch and the local path,** never a PR number alone; every
   command block starts with `cd <path>` (the owner runs them in several repos).
 - **Every PR description gets a Codex tightening pass** after the last code change and before
