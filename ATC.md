@@ -34,6 +34,10 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
   replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
   GitHub-facing text keeps GitHub's syntax (`Fixes #414`).
+- **A precondition rides with the go.** When telling the owner something is ready for his action (push, merge,
+  post), put every precondition in the same sentence, before the action: "after `gh pr edit …`, merge #216", never
+  "#216 can merge" with the edit in a later line. If a pushed branch is behind its local head (an unpushed fix),
+  say "do not merge yet" first. Owner 2026-11-10: he acts on the first statement.
 - **One push source per PR** (rule in `config/agents/AGENTS.md`, "Branches and worktrees for PRs"): the
   PR's head-named branch in `src/d/<repo>/local/<branch>[--pr<N>]`; scratch stacks are reset into it before
   hand-off; `atc branches` shows the state.
