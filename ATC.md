@@ -27,7 +27,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   the report. This applies to the prompts ATC writes as much as to agents: name the scratch path
   when a task will download or generate something large.
 - **`config/dotfiles` is the owner's.** No agent and not ATC commits there: propose the change
-  (a diff or the exact file content) and he commits it.
+  (a diff or the exact file content) and he commits it. The rest of `config/` (`atc`, `atc-box`, `pi-atc`,
+  `pi-nav`) is writable by `atc` on the box (no read-only `config/` since 2026-11-13); change it only when
+  asked, and `atc-box` through a PR from `benomatic42/atc-box` (root installs from it).
 - **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 - **Name PRs, issues and branches with context.** Never a bare `#151`: write
