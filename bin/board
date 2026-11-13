@@ -14,7 +14,7 @@ from each ownership issue (Component / Project) and Epic, its children: sub-issu
 of the same repo named in its body. Mentions: `involves:` the user, open, not in the tree.
 
 Without --dry-run: render the cards, commit them as the board as last seen on the branch
-remote/duckdb-internal of the task-notes repo (plumbing: temporary index, commit-tree,
+remote/<owner>/<repo> (here remote/duckdblabs/duckdb-internal) of the task-notes repo (plumbing: temporary index, commit-tree,
 update-ref; nothing checked out, nothing pushed), then merge that branch into the long-running
 branch `workboard` in its own worktree ($BOARD_WORKTREE, default /opt/workspace/state/workboard).
 main is never touched. A merge conflict is aborted and reported; resolving it is the owner's.
@@ -214,7 +214,7 @@ def prs_of(issue: dict):
 TASKS = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
 WORKTREE = Path(os.environ.get("BOARD_WORKTREE", "/opt/workspace/state/workboard"))
 AGENT = os.environ.get("TASKS_AGENT", "WORKBOARD")
-MIRROR = "refs/heads/remote/duckdb-internal"
+MIRROR = f"refs/heads/remote/{REPO}"
 BRANCH = "workboard"
 
 

@@ -155,7 +155,7 @@ def main():
         sh("rev-parse", "--abbrev-ref", "HEAD", cwd=wt).strip() == "workboard",
     )
     wt_files = sorted(sh("ls-files", "board", cwd=wt).split())
-    mirror = sorted(sh("ls-tree", "-r", "--name-only", "remote/duckdb-internal").split())
+    mirror = sorted(sh("ls-tree", "-r", "--name-only", "remote/duckdblabs/duckdb-internal").split())
     check("pull: workboard has the mirror's cards", wt_files == mirror and len(mirror) == 5)
     check(
         "pull: merge commit with two parents and the trailer",
@@ -166,7 +166,9 @@ def main():
     code, o, e = pull()
     check(
         "second pull, nothing changed: no new mirror commit",
-        code == 0 and "no change" in o and sh("rev-list", "--count", "remote/duckdb-internal").strip() == "1",
+        code == 0
+        and "no change" in o
+        and sh("rev-list", "--count", "remote/duckdblabs/duckdb-internal").strip() == "1",
     )
 
     # a local edit to one card, a remote edit to another: both kept
