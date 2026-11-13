@@ -1,0 +1,266 @@
+#!/usr/bin/env -S python3 -I
+"""Board pull for the workflow (DESIGN.md §7 in state/tasks/atc/workflow-design): the owner's
+items on the Engineering board, rendered as cards.
+
+  board pull --dry-run [--out DIR] [--max-items N]
+
+--dry-run (the only mode so far): read the board through gh-benfleis-ro, write one card per
+item to DIR (default /opt/workspace/src/scratchpad/workflow-design/pull-dry-run), print the tree
+and the mentions inbox. No commit, no branch, no write anywhere but DIR.
+
+Scope: open issues in duckdblabs/duckdb-internal assigned to $BOARD_USER (default benfleis);
+from each ownership issue (Component / Project) and Epic, its children: sub-issues, and issues
+of the same repo named in its body. Mentions: `involves:` the user, open, not in the tree.
+
+This script never sees the token: every GitHub read is a gh-benfleis-ro call.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RO = os.environ.get("BOARD_RO", str(HERE / "gh-benfleis-ro"))
+REPO = "duckdblabs/duckdb-internal"
+USER = os.environ.get("BOARD_USER", "benfleis")
+PROJECT = ("duckdblabs", 43)
+DEFAULT_OUT = Path("/opt/workspace/src/scratchpad/workflow-design/pull-dry-run")
+PARENT_TYPES = {"Project", "Component", "Epic"}
+OWNERSHIP = {"Project", "Component"}
+TYPE_ORDER = {"Project": 0, "Component": 1, "Epic": 2, "Proposal": 3, None: 4}
+
+
+def ro(*args):
+    """One gh-benfleis-ro call; returns its JSON. Replaced in tests."""
+    r = subprocess.run([RO, *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"gh-benfleis-ro {' '.join(args)}: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- refs in bodies
+
+_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(issues|pull)/(\d+)")
+_SHORT = re.compile(r"(?<![\w/#])([\w.-]+/[\w.-]+)?#(\d+)\b")
+
+
+def body_refs(body: str, repo: str = REPO):
+    """Issue/PR refs in a body: [(repo, number, kind)], kind 'issue', 'pull' or 'ref' (unknown)."""
+    body = body or ""
+    out = []
+    text = _LINK.sub(lambda m: " " + m.group(2) + " ", body)  # link text dropped: the URL decides
+    for m in _URL.finditer(text):
+        out.append((m.group(1), int(m.group(3)), "pull" if m.group(2) == "pull" else "issue"))
+    text = _URL.sub(" ", text)
+    for m in _SHORT.finditer(text):
+        out.append((m.group(1) or repo, int(m.group(2)), "ref"))
+    seen, uniq = set(), []
+    for r in out:
+        if (r[0], r[1]) not in seen:
+            seen.add((r[0], r[1]))
+            uniq.append(r)
+    return uniq
+
+
+# ---------------------------------------------------------------- cards
+
+_SLUG = re.compile(r"[^a-z0-9]+")
+
+
+def slug(title: str, taken: set) -> str:
+    words = [w for w in _SLUG.sub(" ", title.lower()).split() if w][:5] or ["item"]
+    base = "-".join(words)[:48].strip("-")
+    s, i = base, 2
+    while s in taken:
+        s, i = f"{base}-{i}", i + 1
+    taken.add(s)
+    return s
+
+
+def board_fields(issue: dict) -> dict:
+    for p in issue.get("projects", []):
+        if (p["org"], p["number"]) == PROJECT:
+            return p["fields"]
+    return {}
+
+
+def ref(repo: str, n: int) -> str:
+    return f"github:{repo}#{n}"
+
+
+def render(issue: dict, ids: dict, children: list, prs: list) -> str:
+    f = board_fields(issue)
+    typ = (issue.get("issueType") or {}).get("name")
+    parent = issue.get("parent")
+    lines = [
+        f"# {issue['title']}",
+        "",
+        f"Id: {ids[issue['number']]}",
+        f"Type: {(typ or 'task').lower()}",
+        f"Board: {ref(REPO, issue['number'])}",
+        f"Status: {f.get('Status') or '-'}",
+        f"Subdomain: {f.get('Subdomain') or '-'}",
+    ]
+    for key in ("Customer", "Milestone", "Priority"):
+        if f.get(key):
+            lines.append(f"{key}: {f[key]}")
+    if issue.get("assignees"):
+        lines.append("Assignees: " + ", ".join(issue["assignees"]))
+    if parent:
+        pid = ids.get(parent["number"]) if parent["repository"]["nameWithOwner"] == REPO else None
+        lines.append(
+            f"Parent: {'card:' + pid if pid else ref(parent['repository']['nameWithOwner'], parent['number'])}"
+        )
+    if prs:
+        lines.append("PRs: " + ", ".join(ref(r, n) for r, n in prs))
+    lines.append(f"Updated: {issue['updatedAt']}   State: {issue['state'].lower()}")
+    lines += ["", "## tl;dr", "", "(local; written by the owner or the agents)", ""]
+    if children:
+        lines += ["## Children", ""]
+        for c in children:
+            cid = ids.get(c["number"])
+            ctype = ((c.get("issueType") or {}).get("name") or "task").lower()
+            mark = "x" if c["state"] == "CLOSED" else " "
+            how = c.get("_how", "")
+            name = f"card:{cid}" if cid else ref(REPO, c["number"])
+            lines.append(f"- [{mark}] {name} ({ctype}{', ' + how if how else ''}) {c['title']}")
+        lines.append("")
+    lines += [
+        "## Board body",
+        "",
+        "<!-- remote: the issue body as last pulled; the owner's section goes between",
+        "     atc:card markers once sync-state writes them -->",
+        "",
+        (issue.get("body") or "(empty)").rstrip(),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- pull
+
+
+def pull(max_items: int, workers: int = 4):
+    seeds = ro("search", f"repo:{REPO} assignee:{USER} is:open", "--max", "200")
+    numbers = [s["number"] for s in seeds]
+    issues, queue, why = {}, list(numbers), {n: "assigned" for n in numbers}
+    with ThreadPoolExecutor(workers) as pool:
+        while queue and len(issues) < max_items:
+            batch = [n for n in dict.fromkeys(queue) if n not in issues][: max_items - len(issues)]
+            queue = []
+            for n, issue in zip(batch, pool.map(lambda n: ro("issue-fields", REPO, str(n)), batch)):
+                issues[n] = issue
+                if (issue.get("issueType") or {}).get("name") in PARENT_TYPES and issue["state"] == "OPEN":
+                    for c in issue["subIssues"]:
+                        if c["repository"]["nameWithOwner"] == REPO and c["number"] not in issues:
+                            queue.append(c["number"])
+                            why.setdefault(c["number"], f"sub-issue of #{n}")
+                    for r, m, kind in body_refs(issue.get("body")):
+                        if r == REPO and kind != "pull" and m not in issues:
+                            queue.append(m)
+                            why.setdefault(m, f"named in #{n}")
+    # A body ref is a child only if its target is on the board (in the Engineering domain): a bare
+    # `#309` meant as duckdb-delta#309 links to an unrelated internal issue on GitHub too.
+    dropped = {n: why[n] for n, i in issues.items() if why.get(n, "").startswith("named in") and not board_fields(i)}
+    for n in dropped:
+        del issues[n]
+    inbox = ro("search", f"repo:{REPO} involves:{USER} is:open", "--max", "500")
+    inbox = [i for i in inbox if i["number"] not in issues]
+    return issues, why, inbox, dropped
+
+
+def children_of(issue: dict, issues: dict):
+    out, seen = [], set()
+    for c in issue["subIssues"]:
+        if c["repository"]["nameWithOwner"] == REPO:
+            out.append({**c, "_how": "sub-issue"})
+            seen.add(c["number"])
+    if (issue.get("issueType") or {}).get("name") in PARENT_TYPES:
+        for r, m, kind in body_refs(issue.get("body")):
+            if r == REPO and kind != "pull" and m not in seen and m in issues:
+                c = issues[m]
+                if (c.get("issueType") or {}).get("name") in OWNERSHIP:
+                    continue  # an ownership issue named in a body is a relation, not a child
+                out.append(
+                    {
+                        "number": m,
+                        "title": c["title"],
+                        "state": c["state"],
+                        "issueType": c.get("issueType"),
+                        "_how": "named in body",
+                    }
+                )
+                seen.add(m)
+    return out
+
+
+def prs_of(issue: dict):
+    return [(r, n) for r, n, kind in body_refs(issue.get("body")) if kind == "pull" or (kind == "ref" and r != REPO)]
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("pull")
+    s.add_argument("--dry-run", action="store_true", required=True, help="the only mode so far")
+    s.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    s.add_argument("--max-items", type=int, default=150)
+    a = p.parse_args(argv)
+
+    try:
+        issues, _why, inbox, dropped = pull(a.max_items)
+    except RuntimeError as e:
+        print(f"board: {e}", file=sys.stderr)
+        return 1
+
+    taken, ids = set(), {}
+    for n in sorted(issues, key=lambda n: (TYPE_ORDER.get((issues[n].get("issueType") or {}).get("name"), 4), n)):
+        ids[n] = slug(issues[n]["title"], taken)
+    a.out.mkdir(parents=True, exist_ok=True)
+    for old in a.out.glob("*.md"):
+        old.unlink()
+    kids = {n: children_of(i, issues) for n, i in issues.items()}
+    for n, issue in issues.items():
+        (a.out / f"{ids[n]}.md").write_text(render(issue, ids, kids[n], prs_of(issue)))
+
+    # tree: roots are items whose parent (sub-issue or body ref) is not in the set
+    has_parent = {c["number"] for cs in kids.values() for c in cs if c["number"] in issues}
+    roots = [n for n in issues if n not in has_parent]
+    roots.sort(key=lambda n: (TYPE_ORDER.get((issues[n].get("issueType") or {}).get("name"), 4), n))
+    shown = set()
+
+    def show(n, depth):
+        i = issues[n]
+        f = board_fields(i)
+        typ = (i.get("issueType") or {}).get("name") or "task"
+        state = "" if i["state"] == "OPEN" else " [closed]"
+        again = " (above)" if n in shown else ""
+        print(f"{'  ' * depth}- #{n} {typ}: {i['title'][:60]}  [{f.get('Status', '-')}]{state}  -> {ids[n]}.md{again}")
+        if n in shown:
+            return
+        shown.add(n)
+        for c in kids[n]:
+            if c["number"] in issues:
+                show(c["number"], depth + 1)
+
+    print(f"# board pull --dry-run: {len(issues)} items, cards in {a.out}\n")
+    for n in roots:
+        show(n, 0)
+    if dropped:
+        print("\n# body refs not followed (target not on the board; a bare #N links to duckdb-internal)\n")
+        for n, w in sorted(dropped.items()):
+            print(f"- #{n} {w}")
+    print(f"\n# mentions inbox (involves:{USER}, open, not above): {len(inbox)}\n")
+    for i in sorted(inbox, key=lambda i: i["updated_at"], reverse=True):
+        print(f"- #{i['number']} {i['title'][:70]}  (updated {i['updated_at'][:10]})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
