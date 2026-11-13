@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """sync-state: run a board plan's GitHub operations with the owner's own gh, on his laptop.
 
-  sync-state PLAN.json          show the plan, check every command, run nothing
-  sync-state PLAN.json --run    run it, asking before each command (y / n = stop / a = all)
+  sync-state PLAN.json REPO          show the plan, check every command, run nothing
+  sync-state PLAN.json REPO --run    run it, asking before each command (y / n = stop / a = all)
 
 The plan (board/outbox/plan.json, written on the box by `board plan`) is a list of plain `gh`
 commands, each with a reason. This script adds nothing clever: it checks each command against the
 allowlist below, substitutes the URLs of issues created earlier in the same plan, and runs it.
 Progress goes to PLAN.json.done, so a run that stops can be resumed without repeating a command.
+
+Bodies are not in the plan: an op names a card by its git blob id, and the body is that card's
+`## tl;dr` section, read with `git -C REPO cat-file blob <id>` from REPO, a local copy of the task
+notes (fetch the workboard branch from the box into it first; a blob id is its content, so what
+is read is what was reviewed). New issue: tl;dr + the card's marker. Existing issue: the tl;dr
+goes between <!-- atc:card --> markers in the current body (prepended if there are none).
 
 Needs gh 2.80+ (issue create --type/--parent, issue edit --add-sub-issue, project item-edit
 --field/--value), logged in as the owner.
@@ -47,6 +53,32 @@ FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
 FIELDS = {"Status", "Subdomain", "Customer"}
 ISSUE_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)$")
 PLACEHOLDER = re.compile(r"^\{(local/[\w.-]+)\}$")
+START, END = "<!-- atc:card -->", "<!-- /atc:card -->"
+
+
+def tldr(card: str) -> str:
+    """The text of the card's `## tl;dr` section."""
+    m = re.search(r"^## tl;dr\n(.*?)(?=^## |\Z)", card, re.MULTILINE | re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def body_for(op: dict, repo: str, current: str) -> str:
+    b = op["body"]
+    card = subprocess.run(
+        ["git", "-C", repo, "cat-file", "blob", b["blob"]], capture_output=True, text=True, check=False
+    )
+    if card.returncode != 0:
+        raise SystemExit(f"   card {b['card']} @ {b['blob'][:10]} not in {repo}: fetch workboard first")
+    text = tldr(card.stdout)
+    if not text:
+        raise SystemExit(f"   card {b['card']} has no tl;dr")
+    if b["mode"] == "new":
+        return f"{text}\n\n<!-- atc:card {b['marker']} -->"
+    section = f"{START}\n### Summary\n\n{text}\n{END}"
+    if START in current and END in current:
+        pre, rest = current.split(START, 1)
+        return f"{pre}{section}{rest.split(END, 1)[1]}".rstrip()
+    return f"{section}\n\n{current.rstrip()}".rstrip()
 
 
 def check(op: dict, captured: set) -> list:
@@ -79,8 +111,22 @@ def check(op: dict, captured: set) -> list:
         bad.append(f"target {pos} is not one issue of an allowed repo")
     if sub == ("issue", "create") and (pos or "-R" not in flags):
         bad.append("issue create needs -R and no positional arguments")
-    if "--body-file" in flags and flags["--body-file"] != ["-"] or ("--body-file" in flags) != ("stdin" in op):
-        bad.append("a body comes only from the plan (--body-file - with stdin)")
+    if "--body-file" in flags and flags["--body-file"] != ["-"] or ("--body-file" in flags) != ("body" in op):
+        bad.append("a body comes only from a card (--body-file - with a body ref)")
+    if "body" in op:
+        b = op["body"]
+        if not (
+            re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", b.get("blob", ""))
+            and b.get("mode") in ("new", "splice")
+            and str(b.get("card", "")).startswith("board/")
+        ):
+            bad.append(f"body ref {b} is not a card blob")
+        if (b.get("mode") == "new") != (sub == ("issue", "create")) or (
+            b.get("mode") == "new" and not re.fullmatch(r"local/[\w.-]+", b.get("marker", ""))
+        ):
+            bad.append("mode new is for issue create only, with a local/<slug> marker")
+        if b.get("mode") == "splice" and not op.get("expect"):
+            bad.append("a body splice needs the current body's hash (expect)")
     for v in flags.get("--parent", []) + flags.get("--add-sub-issue", []):
         if not v.isdigit():
             bad.append(f"parent/sub-issue {v!r} is not an issue number")
@@ -106,10 +152,10 @@ def gh(argv: list, stdin=None) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--run"):
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--run"):
         print(__doc__)
         return 2
-    path, run = Path(sys.argv[1]), len(sys.argv) == 3
+    path, repo, run = Path(sys.argv[1]), sys.argv[2], len(sys.argv) == 4
     plan = json.loads(path.read_text())
     state_path = path.with_name(path.name + ".done")
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done": [], "urls": {}}
@@ -124,7 +170,16 @@ def main() -> int:
         if op.get("capture"):
             captured.add(op["capture"])
         done = "done " if i in state["done"] else ""
-        print(f"{i + 1:2}. {done}{op['why']}\n    gh {' '.join(op['gh'])}{'  < stdin' if 'stdin' in op else ''}")
+        body = f"  < tl;dr of {op['body']['card']}" if "body" in op else ""
+        print(f"{i + 1:2}. {done}{op['why']}\n    gh {' '.join(op['gh'])}{body}")
+        if (
+            "body" in op
+            and subprocess.run(
+                ["git", "-C", repo, "cat-file", "-e", op["body"]["blob"]], capture_output=True, check=False
+            ).returncode
+            != 0
+        ):
+            bad.append(f"card blob {op['body']['blob'][:10]} not in {repo} (fetch workboard)")
         for b in bad:
             print(f"    REFUSED: {b}")
         problems += len(bad)
@@ -145,13 +200,15 @@ def main() -> int:
             continue
         argv = [PLACEHOLDER.sub(lambda m: state["urls"][m.group(1)], a) for a in op["gh"]]
         print(f"\n{i + 1}. {op['why']}\n   gh {' '.join(argv)}")
-        if "stdin" in op:
-            print("   --- body ---\n   " + op["stdin"].replace("\n", "\n   ") + "\n   ------------")
+        now, body = "", None
         if op.get("expect"):
             e = op["expect"]
             now = gh(["issue", "view", str(e["number"]), "-R", e["repo"], "--json", "body", "-q", ".body"])
             if hashlib.sha256(now.rstrip().encode()).hexdigest() != e["body_sha256"]:
                 raise SystemExit("   the issue body changed since the plan was made: stop (pull again on the box)")
+        if "body" in op:
+            body = body_for(op, repo, now)
+            print("   --- body ---\n   " + body.replace("\n", "\n   ") + "\n   ------------")
         if ask:
             answer = input("   run? [y/n/a] ").strip().lower()
             if answer == "a":
@@ -159,7 +216,7 @@ def main() -> int:
             elif answer != "y":
                 print("stopped.")
                 break
-        out = gh(argv, op.get("stdin"))
+        out = gh(argv, body)
         if op.get("capture"):
             url = out.splitlines()[-1].strip()
             if not ISSUE_URL.match(url):

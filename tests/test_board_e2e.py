@@ -244,7 +244,11 @@ def main():
     sh("add", "board", cwd=wt)
     sh("commit", "-qm", "split", cwd=wt)
 
-    # 3. plan
+    # 3. plan (refused while a card is uncommitted: it refers to committed cards)
+    c20.write_text(c20.read_text() + "\n")
+    code, o, e = board("plan", "--sources", str(sf))
+    check("plan refuses uncommitted cards", code == 1 and "commit the card changes first" in e)
+    sh("checkout", "--", str(c20.relative_to(wt)), cwd=wt)
     code, o, _e = board("plan", "--sources", str(sf))
     plan_path = wt / "board/outbox/plan.json"
     plan = json.loads(plan_path.read_text())
@@ -264,6 +268,15 @@ def main():
     )
     check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
     check("plan: touches lists the cards", len(plan["touches"]) == 3)
+    check(
+        "plan: no content, bodies by card blob",
+        "Split per type." not in plan_path.read_text()
+        and all(
+            op["body"]["blob"] == sh("rev-parse", f"HEAD:{op['body']['card']}", cwd=wt).strip()
+            for op in plan["ops"]
+            if "body" in op
+        ),
+    )
     sh("add", "board", cwd=wt)
     sh("commit", "-qm", "plan", cwd=wt)
 
@@ -271,12 +284,16 @@ def main():
     laptop_plan = tmp / "laptop" / "plan.json"
     laptop_plan.parent.mkdir()
     laptop_plan.write_text(plan_path.read_text())
-    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan)])
+    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo)])
     check("sync-state dry: passes the allowlist, runs nothing", code == 0 and "all commands pass" in o and not GH_CALLS)
+    empty = tmp / "empty.git"
+    sh("init", "-q", "--bare", str(empty))
+    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(empty)])
+    check("sync-state refuses when the card blobs are not in the local repo", code == 1 and "fetch workboard" in o)
     builtins_input = builtins.input
     builtins.input = lambda prompt="": "a"
     try:
-        code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), "--run"])
+        code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo), "--run"])
     finally:
         builtins.input = builtins_input
     check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
@@ -294,7 +311,7 @@ def main():
         and all(GH[n]["parent"]["number"] == 20 for n in new)
         and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN"],
     )
-    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), "--run"])
+    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo), "--run"])
     check(
         "sync-state rerun: nothing repeated",
         code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 2,
@@ -332,10 +349,14 @@ def main():
         print("   left:", [op["why"] for op in plan2["ops"]])
 
     # ---- sync-state allowlist ---------------------------------------------------------------
-    def refused(argv, stdin=None, captured=frozenset()):
+    blob = "a" * 40
+
+    def refused(argv, body=None, captured=frozenset(), expect=None):
         op = {"why": "x", "gh": argv}
-        if stdin is not None:
-            op["stdin"] = stdin
+        if body is not None:
+            op["body"] = body
+        if expect:
+            op["expect"] = expect
         return bool(ss.check(op, set(captured)))
 
     check("allow: issue edit type", not refused(["issue", "edit", "5", "-R", R, "--type", "Epic"]))
@@ -402,11 +423,44 @@ def main():
         (["issue", "close", "{local/nope}", "-R", R], "a placeholder nobody created"),
         (["issue", "close", "5", "-R", R, "--reason", "duplicate"], "a close reason off the list"),
     ):
-        check(f"refuse: {why}", refused(argv, stdin="b" if "--body-file" in argv else None))
-    check("refuse: stdin without --body-file", refused(["issue", "edit", "5", "-R", R, "--type", "Epic"], stdin="x"))
+        splice = {"card": "board/x.md", "blob": blob, "mode": "splice"}
+        check(f"refuse: {why}", refused(argv, body=splice if "--body-file" in argv else None, expect={"x": 1}))
+    edit_body = ["issue", "edit", "5", "-R", R, "--body-file", "-"]
+    check(
+        "allow: a body splice with a card blob and expect",
+        not refused(edit_body, {"card": "board/x.md", "blob": blob, "mode": "splice"}, expect={"x": 1}),
+    )
+    check(
+        "refuse: a body ref without --body-file",
+        refused(
+            ["issue", "edit", "5", "-R", R, "--type", "Epic"], {"card": "board/x.md", "blob": blob, "mode": "splice"}
+        ),
+    )
+    check("refuse: --body-file without a body ref", refused(edit_body))
+    check("refuse: a splice without expect", refused(edit_body, {"card": "board/x.md", "blob": blob, "mode": "splice"}))
+    check(
+        "refuse: a body ref that is not a blob id",
+        refused(edit_body, {"card": "board/x.md", "blob": "HEAD", "mode": "splice"}, expect={"x": 1}),
+    )
+    check(
+        "refuse: a body ref outside board/",
+        refused(edit_body, {"card": "/etc/passwd", "blob": blob, "mode": "splice"}, expect={"x": 1}),
+    )
+    check(
+        "refuse: mode new on an edit",
+        refused(edit_body, {"card": "board/x.md", "blob": blob, "mode": "new", "marker": "local/x"}, expect={"x": 1}),
+    )
+    # the laptop's body assembly reads back as the same tl;dr on the box (round trip)
+    card = "# T\n\nType: task\n\n## tl;dr\n\nLine one.\nLine two.\n\n## Children\n\n- x\n"
+    check("laptop tl;dr extraction", ss.tldr(card) == "Line one.\nLine two.")
+    spliced = f"{ss.START}\n### Summary\n\nLine one.\n{ss.END}\n\nold"
+    check(
+        "splice reads back on the box",
+        b.card_tldr(spliced) == "Line one." and b.with_section("old", "Line one.") == spliced,
+    )
     bad_plan = tmp / "bad.json"
     bad_plan.write_text(json.dumps({"workboard": "abc", "ops": [{"why": "x", "gh": ["api", "user"]}]}))
-    code, o, _e = run_main(ss, ["sync-state", str(bad_plan), "--run"])
+    code, o, _e = run_main(ss, ["sync-state", str(bad_plan), str(repo), "--run"])
     check("a plan with one bad command runs nothing", code == 1 and "nothing runs" in o)
 
     print(f"{COUNT[0]} checks, {len(FAILS)} failed" if FAILS else f"{COUNT[0]} checks, all ok")

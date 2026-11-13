@@ -568,17 +568,18 @@ PROJECT_SET = ("Status", "Subdomain", "Customer")  # single-select project field
 MANUAL = ("Priority",)  # org issue field: not settable through the project, so by hand
 
 
-def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple:
-    """(ops, manual, notes) for one source. cards/mirror: path -> text."""
+def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: dict) -> tuple:
+    """(ops, manual, notes) for one source. cards/mirror: path -> text; blobs: path -> git blob id
+    of the committed card, which the laptop reads the body from (the plan carries no content)."""
     ops, manual, notes = [], [], []
     R = src.repo
 
     current = [None]  # the card path the next ops belong to
 
-    def op(why, *argv, stdin=None, capture=None, expect=None):
+    def op(why, *argv, body=None, capture=None, expect=None):
         o = {"why": why, "gh": list(argv), "card": current[0]}
-        if stdin is not None:
-            o["stdin"] = stdin
+        if body is not None:
+            o["body"] = {"card": current[0], "blob": blobs[current[0]], **body}
         if capture:
             o["capture"] = capture
         if expect:
@@ -638,8 +639,6 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple
         name = path[len("board/") : -len(".md")]  # local/<slug>
         current[0] = path
         ph = "{" + name + "}"
-        tldr = card["sections"].get("tl;dr", "").strip()
-        body = f"{tldr}\n\n{CARD_MARK.format(name)}"
         argv = ["issue", "create", "-R", R, "--title", card["title"], "--body-file", "-"]
         typ = card["head"].get("Type", "task")
         if typ not in ("task", "-"):
@@ -649,7 +648,7 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple
             argv += ["--parent", str(parent[1])]
         for who in [a.strip() for a in card["head"].get("Assignees", "").split(",") if a.strip()]:
             argv += ["--assignee", who]
-        op(f"create {name}: {card['title']}", *argv, stdin=body, capture=name)
+        op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name}, capture=name)
         if src.project:
             op(
                 f"{name}: add to project {src.project[0]}/{src.project[1]}",
@@ -729,7 +728,7 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple
                 R,
                 "--body-file",
                 "-",
-                stdin=with_section(remote, t_new),
+                body={"mode": "splice"},
                 expect={"repo": R, "number": n, "body_sha256": body_sha(remote)},
             )
     return ops, manual, notes
@@ -737,9 +736,22 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple
 
 def cmd_plan(a) -> int:
     sources = [s for s in load_sources(a.sources) if s.writer == "laptop:gh"]
-    cards = {str(p.relative_to(WORKTREE)): p.read_text() for p in (WORKTREE / "board").rglob("*.md")}
+    dirty = [
+        line
+        for line in git("status", "--porcelain", "--", "board", cwd=WORKTREE).splitlines()
+        if not line[3:].startswith("board/outbox/")
+    ]
+    if dirty:
+        raise RuntimeError(
+            "plan: commit the card changes first (the plan refers to committed cards):\n  " + "\n  ".join(dirty)
+        )
+    blobs = {}
+    for line in git("ls-tree", "-r", "HEAD", "--", "board", cwd=WORKTREE).splitlines():
+        meta, path = line.split("\t", 1)
+        blobs[path] = meta.split()[2]
+    cards = {p: git("cat-file", "blob", b, cwd=WORKTREE) + "\n" for p, b in blobs.items() if p.endswith(".md")}
     plan = {
-        "version": 1,
+        "version": 2,
         "workboard": git("rev-parse", "HEAD", cwd=WORKTREE),
         "sources": {},
         "ops": [],
@@ -754,7 +766,7 @@ def cmd_plan(a) -> int:
                 mirror[path] = git("show", f"{src.mirror}:{path}") + "\n"
         mine = {p: t for p, t in cards.items() if p.startswith((f"board/{src.repo}/", "board/local/"))}
         proj = project_ids(src) if src.project else None
-        ops, manual, notes = plan_ops(src, mine, mirror, proj)
+        ops, manual, notes = plan_ops(src, mine, mirror, proj, blobs)
         plan["touches"] = sorted(set(plan.get("touches", [])) | {o["card"] for o in ops})
         plan["ops"] += ops
         plan["manual"] += manual
@@ -764,7 +776,8 @@ def cmd_plan(a) -> int:
     out.write_text(json.dumps(plan, indent=1) + "\n")
     print(f"# {len(plan['ops'])} operations -> {out.relative_to(WORKTREE)}\n")
     for i, o in enumerate(plan["ops"], 1):
-        print(f"{i:2}. {o['why']}\n    gh {' '.join(o['gh'])}{'  < stdin' if 'stdin' in o else ''}")
+        body = f"  < body of {o['body']['card']} ({o['body']['mode']})" if "body" in o else ""
+        print(f"{i:2}. {o['why']}\n    gh {' '.join(o['gh'])}{body}")
     for m in plan["manual"]:
         print(f"by hand: {m}")
     for n in plan["notes"]:
