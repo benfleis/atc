@@ -296,6 +296,12 @@ def main():
         and "Agent: WORKBOARD" in sh("log", "-1", "--format=%B", cwd=wt),
     )
 
+    sh("switch", "-q", "-c", "proposal-x", cwd=wt)
+    DATA[R][3]["body"] = "changed while on a proposal branch"
+    code, o, e = pull("--source", "internal")
+    check("pull refuses a worktree on another branch", code == 1 and "not workboard" in e)
+    sh("switch", "-q", "workboard", cwd=wt)
+    DATA[R][3]["body"] = ""
     code, o, e = pull()
     check(
         "second pull, nothing changed",

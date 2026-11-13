@@ -811,6 +811,10 @@ def cmd_pull(a) -> int:
         if unknown:
             raise RuntimeError(f"unknown source(s): {', '.join(sorted(unknown))}")
         sources = [s for s in sources if s.name in a.source]
+    if not a.dry_run and (WORKTREE / ".git").exists():
+        on = git("rev-parse", "--abbrev-ref", "HEAD", cwd=WORKTREE)
+        if on != BRANCH:
+            raise RuntimeError(f"{WORKTREE} is on {on}, not {BRANCH}; switch back before pulling")
     worst, landed = 0, set()
     plan_file = WORKTREE / "board" / "outbox" / "plan.json"
     if a.landed:
