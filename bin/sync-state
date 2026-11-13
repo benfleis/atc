@@ -36,7 +36,7 @@ from pathlib import Path
 
 # ---- the allowlist: what a plan may ask gh to do --------------------------------------------
 REPOS = {"duckdblabs/duckdb-internal"}  # repos the owner posts to through this script
-PROJECT = ("43", "duckdblabs", "PVT_kwDOBMFhrs4BGJwH")  # Engineering board: number, owner, id
+PROJECT = ("43", "duckdblabs")  # the Engineering board: number, owner
 FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
     ("issue", "create"): {
         "-R": True,
@@ -56,7 +56,7 @@ FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
     },
     ("issue", "close"): {"-R": True, "--reason": True},
     ("project", "item-add"): {"--owner": True, "--url": True},
-    ("project", "item-edit"): {"--project-id": True, "--url": True, "--field": True, "--value": True},
+    ("project", "item-edit"): {"--owner": True, "--url": True, "--field": True, "--value": True},
 }
 FIELDS = {"Status", "Subdomain", "Customer"}
 ISSUE_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)$")
@@ -139,10 +139,8 @@ def check(op: dict, captured: set) -> list:
         if not v.isdigit():
             bad.append(f"parent/sub-issue {v!r} is not an issue number")
     if sub[0] == "project":
-        if pos[:1] not in ([PROJECT[0]], []) or flags.get("--owner", [PROJECT[1]]) != [PROJECT[1]]:
-            bad.append("not the Engineering project")
-        if flags.get("--project-id", [PROJECT[2]]) != [PROJECT[2]]:
-            bad.append("not the Engineering project id")
+        if pos != [PROJECT[0]] or flags.get("--owner") != [PROJECT[1]]:
+            bad.append("not the Engineering project (number and --owner)")
         if not all(ok_target(u) for u in flags.get("--url", [""])):
             bad.append(f"url {flags.get('--url')} is not an issue of an allowed repo")
         if sub[1] == "item-edit" and flags.get("--field", [""])[0] not in FIELDS:

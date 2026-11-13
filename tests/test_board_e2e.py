@@ -31,7 +31,7 @@ b = load("board", "board")
 ss = load("sync_state", "sync-state")
 FAILS, COUNT = [], [0]
 R = "duckdblabs/duckdb-internal"
-PID = ss.PROJECT[2]
+PID = "PVT_kwDOBMFhrs4BGJwH"
 
 
 def check(name, cond):
@@ -173,6 +173,8 @@ def fake_gh(argv, stdin=None):
         i["projects"] = i["projects"] or [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": {}}]
         return ""
     if argv[:2] == ["project", "item-edit"]:
+        if not argv[2].isdigit() or "--project-id" in argv:  # what gh 2.102 says about by-name edits
+            raise SystemExit("gh failed (1): provide the project number as an argument when using `--url`, `--field`")
         GH[num(flag("--url")[0])]["projects"][0]["fields"][flag("--field")[0]] = flag("--value")[0]
         return ""
     raise AssertionError(argv)
@@ -371,8 +373,9 @@ def main():
             [
                 "project",
                 "item-edit",
-                "--project-id",
-                PID,
+                "43",
+                "--owner",
+                "duckdblabs",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -396,7 +399,37 @@ def main():
                 "project",
                 "item-edit",
                 "--project-id",
-                "PVT_other",
+                PID,
+                "--url",
+                f"https://github.com/{R}/issues/5",
+                "--field",
+                "Status",
+                "--value",
+                "x",
+            ],
+            "--project-id with names (gh refuses it)",
+        ),
+        (
+            [
+                "project",
+                "item-edit",
+                "43",
+                "--url",
+                f"https://github.com/{R}/issues/5",
+                "--field",
+                "Status",
+                "--value",
+                "x",
+            ],
+            "no --owner",
+        ),
+        (
+            [
+                "project",
+                "item-edit",
+                "44",
+                "--owner",
+                "duckdblabs",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -410,8 +443,9 @@ def main():
             [
                 "project",
                 "item-edit",
-                "--project-id",
-                PID,
+                "43",
+                "--owner",
+                "duckdblabs",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
