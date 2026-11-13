@@ -163,6 +163,36 @@ def main():
         if v is not None:
             os.environ[k] = v
 
+    # -- one guard, several accounts: the name (a symlink) picks the token file and the log
+    st = TMP / "xs2"
+    (st / "gh-bot").mkdir(parents=True)
+    (st / "gh-bot" / "token").write_text("ghp_bot\n")
+    (st / "gh-bot" / "token").chmod(0o600)
+    link = TMP / "gh-bot-ro"
+    link.symlink_to(TOOL)
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_TOKEN_FILE")}
+    env.update({"XDG_STATE_HOME": str(st), "ATC_STATE_DIR": str(TMP / "state2")})
+    r = __import__("subprocess").run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.machinery as m, importlib.util as u, sys;"
+                f"l=m.SourceFileLoader('x', {str(link)!r}); mod=u.module_from_spec(u.spec_from_loader('x', l));"
+                "l.exec_module(mod); print(mod.NAME, mod.TOKEN_ENV, mod.TOKEN_FILE)"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    check(
+        "symlink name gh-bot-ro: own name, env var, shared token file",
+        r.stdout.split() == ["gh-bot-ro", "GH_BOT_RO_TOKEN_FILE", str(st / "gh-bot" / "token")],
+    )
+
     # -- source: no subprocess, no env token
     src = TOOL.read_text()
     check(

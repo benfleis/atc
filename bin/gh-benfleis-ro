@@ -21,7 +21,7 @@ Defence in depth (the token may carry write scopes for now):
    by GET (none is used today).
 4. Host fixed to api.github.com; redirects followed only for GET, only to that host;
    pagination links checked the same way. No method-override headers.
-5. The token comes only from $GH_BENFLEIS_RO_TOKEN_FILE (default
+5. The token comes only from $GH_BENFLEIS_RO_TOKEN_FILE (per name: $GH_<ACCOUNT>_RO_TOKEN_FILE; default
    $XDG_STATE_HOME/gh-benfleis-ro/token, i.e. ~/.local/state/...), read on each call, mode 0600,
    owned by the user. Secrets live under ~/.local/state, not ~/.config, so configs can be
    copied freely.
@@ -44,12 +44,27 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-NAME = "gh-benfleis-ro"
+# The same guard serves several accounts: run it under the account's name (a symlink), e.g.
+# gh-benomatic42-ro -> gh-benfleis-ro. The name picks the token file and the log.
+NAME = Path(__file__).name if Path(__file__).name.startswith("gh-") else "gh-benfleis-ro"
 API_HOST = "api.github.com"
 API = f"https://{API_HOST}"
 STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-TOKEN_FILE = Path(os.environ.get("GH_BENFLEIS_RO_TOKEN_FILE") or STATE_HOME / NAME / "token")
+TOKEN_ENV = NAME.upper().replace("-", "_") + "_TOKEN_FILE"  # GH_BENFLEIS_RO_TOKEN_FILE, ...
+
+
+def _default_token_file() -> Path:
+    own = STATE_HOME / NAME / "token"
+    # gh-<account>-ro may share the account's one token file: ~/.local/state/gh-<account>/token
+    if not own.exists() and NAME.endswith("-ro"):
+        shared = STATE_HOME / NAME[: -len("-ro")] / "token"
+        if shared.exists():
+            return shared
+    return own
+
+
+TOKEN_FILE = Path(os.environ.get(TOKEN_ENV) or _default_token_file())
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ORG_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -180,7 +195,7 @@ def read_token(path: Path | None = None) -> str:
     try:
         st = path.stat()
     except FileNotFoundError:
-        raise Refused(f"no token file {path}; see GH-BENFLEIS-RO.md") from None
+        raise Refused(f"no token file {path} (${TOKEN_ENV}); see GH-BENFLEIS-RO.md") from None
     if not stat.S_ISREG(st.st_mode):
         raise Refused(f"{path} is not a regular file")
     if stat.S_IMODE(st.st_mode) & 0o077:
@@ -467,7 +482,7 @@ def whoami(token: str):
         bar = "!" * 72
         print(
             f"{bar}\n{NAME}: WARNING: this token can WRITE ({', '.join(writes)}).\n"
-            f"{NAME} refuses writes, but the token itself does not. Replace it with a read-only one.\n{bar}",
+            f"{NAME} refuses writes, but the token itself does not; a read-only token is the real guard.\n{bar}",
             file=sys.stderr,
         )
     elif writes is None:

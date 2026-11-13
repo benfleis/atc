@@ -73,6 +73,13 @@ can write); `project-fields` lists Status, Subdomain, Customer, Priority, ...;
 `project-items` prints 3 items with `fields`. The token must not also be exported in
 `~/.local/state/zsh/env-local.zsh` or any env file.
 
+## Other accounts: the same guard under another name
+
+`gh-benomatic42-ro` is a symlink to `gh-benfleis-ro`: the name the tool runs under picks its token
+file (`~/.local/state/<name>/token`, else the account's `~/.local/state/gh-<account>/token`), its
+override (`$GH_BENOMATIC42_RO_TOKEN_FILE`) and its log. Same verbs, same refusals. The board pull
+reads benomatic42 repos through it, never through the read-write `gh-benomatic42`.
+
 ## Naming, shared with gh-benomatic42
 
 Same layout as MIGRATION's `gh-benomatic42` (the bot token's wrapper): tool
