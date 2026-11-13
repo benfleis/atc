@@ -49,6 +49,14 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   the owner pushes (astra, effort high; rule in `config/agents/AGENTS.md`). Name it in every
   fix-agent prompt; a review's PR-description feedback feeds that pass.
 
+## Requests from agents
+
+Agents ask ATC for work by a `Kind: request` entry in `atc/` (AGENTS.md, "Talking to ATC"): a spawn,
+a prompt to another agent, a reap, a move. ATC claims it, acts, and closes it with what it did. When
+the owner asked an agent for it in the wrong pane, the request says so; ATC tells the owner where the
+result is. An agent that spawned something on the owner's explicit word files a note; ATC adds it to
+the respawn list.
+
 ## The wake loop
 
 ATC learns what agents did from the commits in `state/tasks`, not from their panes:
