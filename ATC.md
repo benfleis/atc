@@ -158,6 +158,9 @@ To bring each one back, in a fresh pane (a new shell loads the current env):
 
 ## Gotchas
 
+- pi quits with `/quit`, not `/exit`, and `herdr agent prompt` delivers it as a message to the
+  model, not a command: use `herdr pane send-text <pane> /quit` and `send-keys <pane> enter`.
+  Resume with `pi --session-id NAME` in the same pane, then `herdr agent rename` again.
 - A stray key can interrupt an agent mid tool call. If a call shows as rejected, check what
   actually ran before you assume nothing did.
 
