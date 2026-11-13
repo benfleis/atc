@@ -1,0 +1,417 @@
+#!/usr/bin/env -S python3 -I
+"""Offline end-to-end test of the upward flow: board pull -> local edits on workboard ->
+board plan -> sync-state (with a fake gh that changes a fake GitHub) -> board pull --landed ->
+a second plan is empty. Also sync-state's allowlist. Run: python3 tests/test_board_e2e.py"""
+
+import builtins
+import copy
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+
+
+def load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(BIN / file))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+b = load("board", "board")
+ss = load("sync_state", "sync-state")
+FAILS, COUNT = [], [0]
+R = "duckdblabs/duckdb-internal"
+PID = ss.PROJECT[2]
+
+
+def check(name, cond):
+    COUNT[0] += 1
+    if not cond:
+        print("FAIL " + name)
+        FAILS.append(name)
+
+
+SOURCES = f"""
+user = "me"
+reader = "gh-benfleis-ro"
+
+[[source]]
+name = "internal"
+repo = "{R}"
+project = "duckdblabs/43"
+writer = "laptop:gh"
+visibility = "org"
+push = "owner"
+scope = ["is:open assignee:{{user}}"]
+follow = true
+fields = ["Status", "Subdomain", "Customer?", "Milestone?", "Priority?"]
+"""
+
+# ---- a fake GitHub ------------------------------------------------------------------------------
+GH = {}
+
+
+def mk(n, title, typ=None, body="", fields=None, assignees=("me",), parent=None, state="OPEN"):
+    GH[n] = {
+        "number": n,
+        "title": title,
+        "state": state,
+        "body": body,
+        "updatedAt": "2026-11-13T00:00:00Z",
+        "issueType": {"name": typ} if typ else None,
+        "assignees": list(assignees),
+        "labels": [],
+        "milestone": None,
+        "parent": {"number": parent, "title": "", "state": "OPEN", "repository": {"nameWithOwner": R}}
+        if parent
+        else None,
+        "subs": [],
+        "projects": [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": dict(fields or {})}],
+    }
+    if parent:
+        GH[parent]["subs"].append(n)
+
+
+mk(10, "Epic FYQ3", "Epic", body="tasks: #20", fields={"Status": "Long-running", "Subdomain": "Databricks"})
+mk(20, "Types generic", None, body="old text", fields={"Status": "In Progress"})
+mk(21, "Interval", None, body="intervals", fields={"Status": "In Progress"}, parent=20)
+
+
+def issue_view(n):
+    i = copy.deepcopy(GH[n])
+    i["subIssues"] = [
+        {
+            "number": s,
+            "title": GH[s]["title"],
+            "state": GH[s]["state"],
+            "updatedAt": "t",
+            "issueType": GH[s]["issueType"],
+            "repository": {"nameWithOwner": R},
+            "assignees": [],
+        }
+        for s in i.pop("subs")
+    ]
+    return i
+
+
+def fake_ro(reader, *args):
+    if args[0] == "search":
+        return [{"number": n} for n, i in GH.items() if i["state"] == "OPEN" and "me" in i["assignees"]]
+    if args[0] == "issue-fields":
+        return issue_view(int(args[2]))
+    if args[0] == "project-fields":
+        opts = lambda *xs: [{"id": x, "name": x} for x in xs]
+        return {
+            "id": PID,
+            "fields": {
+                "nodes": [
+                    {"name": "Status", "options": opts("Backlog", "TODO", "In Progress", "Long-running", "Done")},
+                    {"name": "Subdomain", "options": opts("Databricks", "Azure")},
+                    {"name": "Customer", "options": opts("Databricks")},
+                    {"name": "Priority", "options": []},
+                ]
+            },
+        }
+    raise AssertionError(args)
+
+
+GH_CALLS = []
+
+
+def fake_gh(argv, stdin=None):
+    """Enough of gh for the plan's commands; changes GH."""
+    GH_CALLS.append(argv)
+    num = lambda t: int(re.search(r"(\d+)$", t).group(1))
+    flag = lambda f: [argv[i + 1] for i, a in enumerate(argv) if a == f]
+    if argv[:2] == ["issue", "view"]:
+        return GH[int(argv[2])]["body"]
+    if argv[:2] == ["issue", "create"]:
+        n = max(GH) + 1
+        typ = (flag("--type") or [None])[0]
+        mk(
+            n,
+            flag("--title")[0],
+            typ,
+            body=stdin,
+            assignees=flag("--assignee"),
+            parent=int(flag("--parent")[0]) if flag("--parent") else None,
+        )
+        GH[n]["projects"] = []
+        return f"https://github.com/{R}/issues/{n}"
+    if argv[:2] == ["issue", "edit"]:
+        i = GH[num(argv[2])]
+        if flag("--type"):
+            i["issueType"] = {"name": flag("--type")[0]}
+        i["assignees"] += flag("--add-assignee")
+        if flag("--body-file"):
+            i["body"] = stdin
+        for s in flag("--add-sub-issue"):
+            GH[int(s)]["parent"] = {
+                "number": i["number"],
+                "title": "",
+                "state": "OPEN",
+                "repository": {"nameWithOwner": R},
+            }
+            i["subs"].append(int(s))
+        return ""
+    if argv[:2] == ["issue", "close"]:
+        GH[num(argv[2])]["state"] = "CLOSED"
+        GH[num(argv[2])]["projects"][0]["fields"]["Status"] = "Done"
+        return ""
+    if argv[:2] == ["project", "item-add"]:
+        i = GH[num(flag("--url")[0])]
+        i["projects"] = i["projects"] or [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": {}}]
+        return ""
+    if argv[:2] == ["project", "item-edit"]:
+        GH[num(flag("--url")[0])]["projects"][0]["fields"][flag("--field")[0]] = flag("--value")[0]
+        return ""
+    raise AssertionError(argv)
+
+
+def run_main(mod, argv):
+    o, e = io.StringIO(), io.StringIO()
+    old = sys.argv
+    sys.argv = argv
+    try:
+        with redirect_stdout(o), redirect_stderr(e):
+            code = mod.main()
+    except SystemExit as x:
+        code = x.code
+    finally:
+        sys.argv = old
+    return code, o.getvalue(), e.getvalue()
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp())
+    os.environ.update(
+        {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    )
+    repo = tmp / "tasks"
+    repo.mkdir()
+    sh = lambda *a, cwd=repo: (
+        subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True, check=True).stdout
+    )
+    sh("init", "-q", "-b", "main")
+    sh("commit", "-q", "--allow-empty", "-m", "init")
+    b.TASKS, b.WORKTREE = repo, tmp / "workboard"
+    wt = b.WORKTREE
+    b.ro = fake_ro
+    ss.gh = fake_gh
+    sf = tmp / "sources.toml"
+    sf.write_text(SOURCES)
+
+    def board(*argv):
+        o, e = io.StringIO(), io.StringIO()
+        with redirect_stdout(o), redirect_stderr(e):
+            c = b.main(list(argv))
+        return c, o.getvalue(), e.getvalue()
+
+    # 1. first pull
+    code, o, _e = board("pull", "--sources", str(sf))
+    check("pull 1: ok, 3 cards", code == 0 and len(sh("ls-files", "board", cwd=wt).split()) == 3)
+    c20 = wt / f"board/{R}/issue-20--types-generic.md"
+
+    # 2. the owner's change on workboard: #20 becomes an epic, two new local cards under it
+    t = c20.read_text()
+    t = t.replace("Type: task", "Type: epic").replace("Status: In Progress", "Status: Long-running")
+    t = t.replace("Subdomain: -", "Subdomain: Databricks")
+    t = t.replace("(local; written by the owner or the agents)", "Split per type.")
+    t = t.replace(
+        f"- [ ] github:{R}#21 (task, sub-issue) Interval",
+        f"- [ ] github:{R}#21 (task, sub-issue) Interval\n- [x] local:done-one (task, sub-issue, new) Done one",
+    )
+    c20.write_text(t)
+    (wt / "board/local").mkdir()
+    (wt / "board/local/done-one.md").write_text(
+        f"# Done one\n\nType: task\nBoard: new github:{R}\nStatus: Done\nSubdomain: Databricks\nAssignees: me\n"
+        f"Parent: github:{R}#20\n\n## tl;dr\n\nIt is done.\n"
+    )
+    (wt / "board/local/later.md").write_text(
+        f"# Later\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nPriority: 3 - Goal\nSubdomain: Databricks\n"
+        f"Parent: github:{R}#20\n\n## tl;dr\n\nNot now.\n"
+    )
+    sh("add", "board", cwd=wt)
+    sh("commit", "-qm", "split", cwd=wt)
+
+    # 3. plan
+    code, o, _e = board("plan", "--sources", str(sf))
+    plan_path = wt / "board/outbox/plan.json"
+    plan = json.loads(plan_path.read_text())
+    whys = [op["why"] for op in plan["ops"]]
+    check("plan: creates both local cards", sum(w.startswith("create local/") for w in whys) == 2)
+    check(
+        "plan: #20 type, Status, Subdomain, body",
+        any("#20: type" in w for w in whys)
+        and any("#20: Status In Progress -> Long-running" in w for w in whys)
+        and any("#20: Subdomain" in w for w in whys)
+        and any("#20: body" in w for w in whys),
+    )
+    check(
+        "plan: Done = close, after the fields",
+        whys.index("local/done-one: Done = closed (the board moves it)")
+        > whys.index("local/done-one: Subdomain - -> Databricks"),
+    )
+    check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
+    check("plan: touches lists the cards", len(plan["touches"]) == 3)
+    sh("add", "board", cwd=wt)
+    sh("commit", "-qm", "plan", cwd=wt)
+
+    # 4. sync-state, on "the laptop": its own copy of the plan (progress file next to it)
+    laptop_plan = tmp / "laptop" / "plan.json"
+    laptop_plan.parent.mkdir()
+    laptop_plan.write_text(plan_path.read_text())
+    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan)])
+    check("sync-state dry: passes the allowlist, runs nothing", code == 0 and "all commands pass" in o and not GH_CALLS)
+    builtins_input = builtins.input
+    builtins.input = lambda prompt="": "a"
+    try:
+        code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), "--run"])
+    finally:
+        builtins.input = builtins_input
+    check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
+    check(
+        "GitHub: #20 is an epic, Long-running, body has the section",
+        GH[20]["issueType"] == {"name": "Epic"}
+        and GH[20]["projects"][0]["fields"]["Status"] == "Long-running"
+        and "<!-- atc:card -->" in GH[20]["body"]
+        and "old text" in GH[20]["body"],
+    )
+    new = [n for n in GH if n > 21]
+    check(
+        "GitHub: two new sub-issues of #20, one closed",
+        len(new) == 2
+        and all(GH[n]["parent"]["number"] == 20 for n in new)
+        and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN"],
+    )
+    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), "--run"])
+    check(
+        "sync-state rerun: nothing repeated",
+        code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 2,
+    )
+
+    # the closed one is not assigned-open any more; give the open one an assignee so it is in scope
+    # through #20's sub-issues either way (follow from the epic)
+    # 5. pull --landed
+    code, o, _e = board("pull", "--sources", str(sf), "--landed")
+    check("pull --landed: ok", code == 0)
+    files = sh("ls-files", "board", cwd=wt).split()
+    check(
+        "local cards gone, issue cards there",
+        not any(f.startswith("board/local/") for f in files)
+        and sum(f.startswith(f"board/{R}/issue-") for f in files) == 5,
+    )
+    t20 = c20.read_text()
+    check(
+        "#20 card: refs to the new issues, no local: left",
+        "local:" not in t20 and all(f"github:{R}#{n}" in t20 for n in new),
+    )
+    later = next(wt.glob(f"board/{R}/issue-*--later.md")).read_text()
+    check("new card carries its tl;dr from the issue body", "## tl;dr\n\nNot now." in later)
+    check("plan moved to landed-*.json", not plan_path.exists() and list((wt / "board/outbox").glob("landed-*.json")))
+    check("workboard clean", sh("status", "--porcelain", cwd=wt) == "")
+
+    # 6. nothing left to push
+    _code, _o, _e = board("plan", "--sources", str(sf))
+    plan2 = json.loads(plan_path.read_text())
+    check(
+        "second plan: only the by-hand Priority left, no ops",
+        plan2["ops"] == [],
+    )
+    if plan2["ops"]:
+        print("   left:", [op["why"] for op in plan2["ops"]])
+
+    # ---- sync-state allowlist ---------------------------------------------------------------
+    def refused(argv, stdin=None, captured=frozenset()):
+        op = {"why": "x", "gh": argv}
+        if stdin is not None:
+            op["stdin"] = stdin
+        return bool(ss.check(op, set(captured)))
+
+    check("allow: issue edit type", not refused(["issue", "edit", "5", "-R", R, "--type", "Epic"]))
+    check(
+        "allow: item-edit Status",
+        not refused(
+            [
+                "project",
+                "item-edit",
+                "--project-id",
+                PID,
+                "--url",
+                f"https://github.com/{R}/issues/5",
+                "--field",
+                "Status",
+                "--value",
+                "TODO",
+            ]
+        ),
+    )
+    for argv, why in (
+        (["api", "repos/x/y/issues/1", "-X", "DELETE"], "gh api"),
+        (["issue", "delete", "5", "-R", R], "issue delete"),
+        (["issue", "edit", "5", "-R", "other/repo", "--type", "Epic"], "another repo"),
+        (["issue", "edit", "5", "--type", "Epic"], "a number without -R"),
+        (["issue", "edit", "https://github.com/other/repo/issues/5", "--type", "Epic"], "a URL of another repo"),
+        (["issue", "edit", "5", "-R", R, "--remove-sub-issue", "6"], "a flag not on the list"),
+        (["issue", "edit", "5", "-R", R, "--body-file", "/etc/passwd"], "a body from a file"),
+        (["issue", "create", "-R", R, "--title", "x", "--web"], "--web"),
+        (
+            [
+                "project",
+                "item-edit",
+                "--project-id",
+                "PVT_other",
+                "--url",
+                f"https://github.com/{R}/issues/5",
+                "--field",
+                "Status",
+                "--value",
+                "x",
+            ],
+            "another project",
+        ),
+        (
+            [
+                "project",
+                "item-edit",
+                "--project-id",
+                PID,
+                "--url",
+                f"https://github.com/{R}/issues/5",
+                "--field",
+                "Title",
+                "--value",
+                "x",
+            ],
+            "a field not on the list",
+        ),
+        (
+            ["project", "item-add", "44", "--owner", "duckdblabs", "--url", f"https://github.com/{R}/issues/5"],
+            "project 44",
+        ),
+        (["issue", "close", "{local/nope}", "-R", R], "a placeholder nobody created"),
+        (["issue", "close", "5", "-R", R, "--reason", "duplicate"], "a close reason off the list"),
+    ):
+        check(f"refuse: {why}", refused(argv, stdin="b" if "--body-file" in argv else None))
+    check("refuse: stdin without --body-file", refused(["issue", "edit", "5", "-R", R, "--type", "Epic"], stdin="x"))
+    bad_plan = tmp / "bad.json"
+    bad_plan.write_text(json.dumps({"workboard": "abc", "ops": [{"why": "x", "gh": ["api", "user"]}]}))
+    code, o, _e = run_main(ss, ["sync-state", str(bad_plan), "--run"])
+    check("a plan with one bad command runs nothing", code == 1 and "nothing runs" in o)
+
+    print(f"{COUNT[0]} checks, {len(FAILS)} failed" if FAILS else f"{COUNT[0]} checks, all ok")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

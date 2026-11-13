@@ -125,13 +125,14 @@ PROJECT_FIELDS = """
 query($org: String!, $n: Int!) {
   organization(login: $org) {
     projectV2(number: $n) {
+      id
       title
       shortDescription
       fields(first: 50) {
         nodes {
           __typename
-          ... on ProjectV2FieldCommon { name dataType }
-          ... on ProjectV2SingleSelectField { options { name } }
+          ... on ProjectV2FieldCommon { id name dataType }
+          ... on ProjectV2SingleSelectField { options { id name } }
           ... on ProjectV2IterationField { configuration { iterations { title startDate } } }
         }
       }

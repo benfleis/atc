@@ -5,6 +5,8 @@ GitHub issues, from every source in board/sources.toml, as one card file per iss
   board pull [--source NAME]... [--sources FILE] [--max-items N]
   board pull --dry-run [--out DIR] [--source NAME]... [--sources FILE]
   board sources [--sources FILE]            print the sources as read
+  board plan [--sources FILE]               write board/outbox/plan.json: the GitHub operations
+                                            that take workboard's card changes upward
 
 Per source (sources.toml): its scope searches, and for a source with `follow = true` the
 children of its ownership issues and epics (sub-issues, and same-repo issues named in their
@@ -242,7 +244,7 @@ def render(src: Source, issue: dict, children: list, prs: list) -> str:
     if prs:
         lines.append("PRs: " + ", ".join(ref(r, n) for r, n in prs))
     lines.append(f"Updated: {issue['updatedAt']}   State: {issue['state'].lower()}")
-    lines += ["", "## tl;dr", "", "(local; written by the owner or the agents)", ""]
+    lines += ["", "## tl;dr", "", card_tldr(issue.get("body")) or PLACEHOLDER_TLDR, ""]
     if children:
         lines += ["## Children", ""]
         for c in children:
@@ -261,6 +263,29 @@ def render(src: Source, issue: dict, children: list, prs: list) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+PLACEHOLDER_TLDR = "(local; written by the owner or the agents)"
+CARD_MARK = "<!-- atc:card {} -->"
+_MARK = re.compile(r"<!-- atc:card (local/[\w.-]+) -->")
+SECTION_START, SECTION_END = "<!-- atc:card -->", "<!-- /atc:card -->"
+
+
+def card_tldr(body: str) -> str:
+    """The card's tl;dr as sync-state put it on GitHub: the atc:card section of an existing issue,
+    or the text above the marker of an issue it created. Empty if neither."""
+    body = body or ""
+    if SECTION_START in body and SECTION_END in body:
+        text = body.split(SECTION_START, 1)[1].split(SECTION_END, 1)[0].strip()
+        return re.sub(r"^### Summary\s*", "", text).strip()
+    m = _MARK.search(body)
+    return body[: m.start()].strip() if m else ""
+
+
+def landed_from(body: str):
+    """local/<slug> if this issue was created from a local card."""
+    m = _MARK.search(body or "")
+    return m.group(1) if m else None
 
 
 # ---------------------------------------------------------------- pull
@@ -405,7 +430,10 @@ def merged_already(src: Source) -> bool:
     return r.returncode == 0
 
 
-def merge_mirror(src: Source, count: int) -> int:
+def merge_mirror(src: Source, count: int, landed: set = frozenset()) -> int:
+    """Merge the source's mirror into workboard. `landed`: card paths a plan just pushed; a
+    conflict inside them takes GitHub's side (it is the result of that push). Any other conflict
+    aborts the merge."""
     ensure_worktree()
     if git("status", "--porcelain", cwd=WORKTREE):
         raise RuntimeError(f"{WORKTREE} has uncommitted changes; commit or stash them first")
@@ -420,11 +448,324 @@ def merge_mirror(src: Source, count: int) -> int:
         print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {src.mirror} into {BRANCH}")
         return 0
     conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=WORKTREE, check=False)
+    if conflicts and set(conflicts.splitlines()) <= set(landed):
+        for f in conflicts.splitlines():
+            git("checkout", "--theirs", "--", f, cwd=WORKTREE)
+            git("add", "--", f, cwd=WORKTREE)
+        git("commit", "-q", "--no-edit", cwd=WORKTREE)
+        print(
+            f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {src.mirror} into {BRANCH}; "
+            f"GitHub's side kept for the pushed cards: {', '.join(conflicts.splitlines())}"
+        )
+        return 0
     git("merge", "--abort", cwd=WORKTREE, check=False)
     print(f"board: merge of {src.mirror} into {BRANCH} conflicts; aborted, nothing changed:", file=sys.stderr)
     for f in conflicts.splitlines():
         print(f"  {f}", file=sys.stderr)
     return 3
+
+
+def ingest_landed(src: Source) -> None:
+    """Local cards whose issue now exists (its body carries the card's marker) are replaced by the
+    issue's card: the local file goes, `local:<slug>` refs become the issue's ref."""
+    moved = {}
+    for path in git("ls-files", f"board/{src.repo}", cwd=WORKTREE).splitlines():
+        text = (WORKTREE / path).read_text()
+        m = re.search(r"^Board: (github:\S+)$", text, re.MULTILINE)
+        name = landed_from(text)
+        if m and name and (WORKTREE / "board" / f"{name}.md").exists():
+            moved[name] = m.group(1)
+    if not moved:
+        return
+    for name in moved:
+        git("rm", "-q", "--", f"board/{name}.md", cwd=WORKTREE)
+    for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
+        p = WORKTREE / path
+        if not path.endswith(".md") or not p.exists():
+            continue
+        text = p.read_text()
+        new = re.sub(r"\blocal:(?:local/)?([\w.-]+)", lambda m: moved.get("local/" + m.group(1), m.group(0)), text)
+        if new != text:
+            p.write_text(new)
+            git("add", "--", path, cwd=WORKTREE)
+    landed = ", ".join(f"{k} -> {v}" for k, v in sorted(moved.items()))
+    git("commit", "-q", "-m", f"board: local cards landed: {landed}\n\nAgent: {AGENT}", cwd=WORKTREE)
+    print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} {landed}")
+
+
+# ---------------------------------------------------------------- plan (upward)
+#
+# The plan is the whole interface to the owner's laptop: a list of plain `gh` commands, each
+# with a reason, that config/atc/bin/sync-state shows and runs with his token. Everything clever
+# happens here, on the box; sync-state only checks the commands against a short allowlist.
+
+CARD_HEAD = re.compile(r"^([A-Z][\w-]*): (.*)$")
+
+
+def parse_card(text: str) -> dict:
+    lines = text.splitlines()
+    title = lines[0][2:].strip() if lines and lines[0].startswith("# ") else ""
+    head, i = {}, 1
+    while i < len(lines) and not lines[i].startswith("## "):
+        m = CARD_HEAD.match(lines[i])
+        if m:
+            head[m.group(1)] = m.group(2).strip()
+        i += 1
+    sections, name, buf = {}, None, []
+    for line in lines[i:]:
+        if line.startswith("## "):
+            if name:
+                sections[name] = "\n".join(buf).strip()
+            name, buf = line[3:].strip(), []
+        else:
+            buf.append(line)
+    if name:
+        sections[name] = "\n".join(buf).strip()
+    return {"title": title, "head": head, "sections": sections}
+
+
+def gh_ref(value: str):
+    m = re.fullmatch(r"github:([\w.-]+/[\w.-]+)#(\d+)", value or "")
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def children_refs(card: dict) -> list:
+    out = []
+    for line in card["sections"].get("Children", "").splitlines():
+        m = re.match(r"- \[[ x]\] (github:[\w./-]+#\d+|local:[\w.-]+) \(([^)]*)\)", line)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def body_sha(body: str) -> str:
+    import hashlib
+
+    return hashlib.sha256((body or "").rstrip().encode()).hexdigest()
+
+
+def with_section(body: str, tldr: str) -> str:
+    section = f"{SECTION_START}\n### Summary\n\n{tldr}\n{SECTION_END}"
+    body = (body or "").rstrip()
+    if SECTION_START in body and SECTION_END in body:
+        pre, rest = body.split(SECTION_START, 1)
+        post = rest.split(SECTION_END, 1)[1]
+        return f"{pre}{section}{post}".rstrip()
+    return f"{section}\n\n{body}".rstrip()
+
+
+def project_ids(src: Source) -> dict:
+    org, n = src.project
+    data = ro(src.reader, "project-fields", org, str(n))
+    return {"id": data["id"], "fields": {f["name"]: f for f in data["fields"]["nodes"] if f.get("name")}}
+
+
+PROJECT_SET = ("Status", "Subdomain", "Customer")  # single-select project fields sync-state may set
+MANUAL = ("Priority",)  # org issue field: not settable through the project, so by hand
+
+
+def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None) -> tuple:
+    """(ops, manual, notes) for one source. cards/mirror: path -> text."""
+    ops, manual, notes = [], [], []
+    R = src.repo
+
+    current = [None]  # the card path the next ops belong to
+
+    def op(why, *argv, stdin=None, capture=None, expect=None):
+        o = {"why": why, "gh": list(argv), "card": current[0]}
+        if stdin is not None:
+            o["stdin"] = stdin
+        if capture:
+            o["capture"] = capture
+        if expect:
+            o["expect"] = expect
+        ops.append(o)
+
+    def set_fields(target, head, old_head, label):
+        close = False
+        for f in PROJECT_SET:
+            new, old = head.get(f), (old_head or {}).get(f)
+            if not new or new in ("-",) or new == old:
+                continue
+            if f == "Status" and new == "Done":
+                close = True  # last, after the other fields
+                continue
+            if proj and f in proj["fields"] and new not in [o["name"] for o in proj["fields"][f].get("options", [])]:
+                notes.append(f"{label}: {f} {new!r} is not an option on the board; skipped")
+                continue
+            op(
+                f"{label}: {f} {old or '-'} -> {new}",
+                "project",
+                "item-edit",
+                "--project-id",
+                proj["id"],
+                "--url",
+                target,
+                "--field",
+                f,
+                "--value",
+                new,
+            )
+        for f in MANUAL:
+            new, old = head.get(f), (old_head or {}).get(f)
+            if new and new != "-" and new != old:
+                manual.append(f"{label}: set {f} to {new!r} by hand (org issue field)")
+        if close:
+            op(
+                f"{label}: Done = closed (the board moves it)",
+                "issue",
+                "close",
+                target,
+                "-R",
+                R,
+                "--reason",
+                "completed",
+            )
+
+    org_proj = f"{src.project[0]}" if src.project else None
+    # 1. local cards that create an issue in this repo
+    for path, text in sorted(cards.items()):
+        if not path.startswith("board/local/"):
+            continue
+        card = parse_card(text)
+        target_repo = (card["head"].get("Board", "").split() + [""])[1].removeprefix("github:")
+        if not card["head"].get("Board", "").startswith("new ") or target_repo != R:
+            continue
+        name = path[len("board/") : -len(".md")]  # local/<slug>
+        current[0] = path
+        ph = "{" + name + "}"
+        tldr = card["sections"].get("tl;dr", "").strip()
+        body = f"{tldr}\n\n{CARD_MARK.format(name)}"
+        argv = ["issue", "create", "-R", R, "--title", card["title"], "--body-file", "-"]
+        typ = card["head"].get("Type", "task")
+        if typ not in ("task", "-"):
+            argv += ["--type", typ.capitalize()]
+        parent = gh_ref(card["head"].get("Parent", ""))
+        if parent and parent[0] == R:
+            argv += ["--parent", str(parent[1])]
+        for who in [a.strip() for a in card["head"].get("Assignees", "").split(",") if a.strip()]:
+            argv += ["--assignee", who]
+        op(f"create {name}: {card['title']}", *argv, stdin=body, capture=name)
+        if src.project:
+            op(
+                f"{name}: add to project {src.project[0]}/{src.project[1]}",
+                "project",
+                "item-add",
+                str(src.project[1]),
+                "--owner",
+                org_proj,
+                "--url",
+                ph,
+            )
+            set_fields(ph, card["head"], None, name)
+    # 2. existing issues whose card changed against the mirror
+    for path, text in sorted(cards.items()):
+        m = re.match(rf"board/{re.escape(R)}/issue-(\d+)--", path)
+        if not m or path not in mirror or text == mirror[path]:
+            continue
+        n = int(m.group(1))
+        current[0] = path
+        new, old = parse_card(text), parse_card(mirror[path])
+        label = f"#{n}"
+        url = f"https://github.com/{R}/issues/{n}"
+        if new["head"].get("Type") != old["head"].get("Type"):
+            op(
+                f"{label}: type {old['head'].get('Type')} -> {new['head'].get('Type')}",
+                "issue",
+                "edit",
+                str(n),
+                "-R",
+                R,
+                "--type",
+                new["head"]["Type"].capitalize(),
+            )
+        olda = {a.strip() for a in old["head"].get("Assignees", "").split(",") if a.strip()}
+        for who in [a.strip() for a in new["head"].get("Assignees", "").split(",") if a.strip()]:
+            if who not in olda:
+                op(f"{label}: assign {who}", "issue", "edit", str(n), "-R", R, "--add-assignee", who)
+        if src.project:
+            set_fields(url, new["head"], old["head"], label)
+        if new["head"].get("Parent") != old["head"].get("Parent"):
+            p_new = gh_ref(new["head"].get("Parent", ""))
+            if new["head"].get("Type") == "epic":
+                notes.append(
+                    f"{label}: parent -> {new['head'].get('Parent')}: an epic is referenced from its parent's "
+                    "body (Engineering spec), not made a sub-issue; check that body names it"
+                )
+            elif p_new and p_new[0] == R:
+                op(f"{label}: parent -> #{p_new[1]}", "issue", "edit", str(n), "-R", R, "--parent", str(p_new[1]))
+        oldc = {c for c, _ in children_refs(old)}
+        for c, how in children_refs(new):
+            ref_ = gh_ref(c)
+            if c in oldc or "sub-issue" not in how:
+                continue
+            if ref_ and ref_[0] == R:
+                op(
+                    f"{label}: add sub-issue #{ref_[1]}",
+                    "issue",
+                    "edit",
+                    str(n),
+                    "-R",
+                    R,
+                    "--add-sub-issue",
+                    str(ref_[1]),
+                )
+            # local: children become sub-issues through their own create --parent
+        t_new, t_old = new["sections"].get("tl;dr", ""), old["sections"].get("tl;dr", "")
+        if t_new and t_new != t_old and t_new != PLACEHOLDER_TLDR:
+            remote = old["sections"].get("Board body", "")
+            remote = re.sub(r"^<!-- remote:.*?-->\s*", "", remote, flags=re.DOTALL)
+            remote = "" if remote == "(empty)" else remote
+            op(
+                f"{label}: body: put the card's tl;dr in the atc:card section (rest of the body unchanged)",
+                "issue",
+                "edit",
+                str(n),
+                "-R",
+                R,
+                "--body-file",
+                "-",
+                stdin=with_section(remote, t_new),
+                expect={"repo": R, "number": n, "body_sha256": body_sha(remote)},
+            )
+    return ops, manual, notes
+
+
+def cmd_plan(a) -> int:
+    sources = [s for s in load_sources(a.sources) if s.writer == "laptop:gh"]
+    cards = {str(p.relative_to(WORKTREE)): p.read_text() for p in (WORKTREE / "board").rglob("*.md")}
+    plan = {
+        "version": 1,
+        "workboard": git("rev-parse", "HEAD", cwd=WORKTREE),
+        "sources": {},
+        "ops": [],
+        "manual": [],
+        "notes": [],
+    }
+    for src in sources:
+        mirror = {}
+        if ref_exists(src.mirror):
+            plan["sources"][src.repo] = git("rev-parse", src.mirror)
+            for path in git("ls-tree", "-r", "--name-only", src.mirror).splitlines():
+                mirror[path] = git("show", f"{src.mirror}:{path}") + "\n"
+        mine = {p: t for p, t in cards.items() if p.startswith((f"board/{src.repo}/", "board/local/"))}
+        proj = project_ids(src) if src.project else None
+        ops, manual, notes = plan_ops(src, mine, mirror, proj)
+        plan["touches"] = sorted(set(plan.get("touches", [])) | {o["card"] for o in ops})
+        plan["ops"] += ops
+        plan["manual"] += manual
+        plan["notes"] += notes
+    out = WORKTREE / "board" / "outbox" / "plan.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(plan, indent=1) + "\n")
+    print(f"# {len(plan['ops'])} operations -> {out.relative_to(WORKTREE)}\n")
+    for i, o in enumerate(plan["ops"], 1):
+        print(f"{i:2}. {o['why']}\n    gh {' '.join(o['gh'])}{'  < stdin' if 'stdin' in o else ''}")
+    for m in plan["manual"]:
+        print(f"by hand: {m}")
+    for n in plan["notes"]:
+        print(f"note: {n}")
+    return 0
 
 
 # ---------------------------------------------------------------- main
@@ -466,7 +807,12 @@ def cmd_pull(a) -> int:
         if unknown:
             raise RuntimeError(f"unknown source(s): {', '.join(sorted(unknown))}")
         sources = [s for s in sources if s.name in a.source]
-    worst = 0
+    worst, landed = 0, set()
+    plan_file = WORKTREE / "board" / "outbox" / "plan.json"
+    if a.landed:
+        if not plan_file.exists():
+            raise RuntimeError(f"--landed: no {plan_file}")
+        landed = set(json.loads(plan_file.read_text()).get("touches", []))
     for src in sources:
         issues, _why, inbox, dropped = pull(src, a.max_items)
         known = {} if a.dry_run else existing_paths(src)
@@ -489,7 +835,9 @@ def cmd_pull(a) -> int:
         else:
             commit = record_mirror(src, files, len(issues))
             print(f"{commit[:7]} {src.mirror}" if commit else f"no change on {src.mirror}")
-            code = 0 if merged_already(src) else merge_mirror(src, len(issues))
+            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed)
+            if code == 0:
+                ingest_landed(src)
             worst = max(worst, code)
             print()
         show_tree(src, issues, kids, paths)
@@ -502,6 +850,11 @@ def cmd_pull(a) -> int:
             for i in sorted(inbox, key=lambda i: i["updated_at"], reverse=True):
                 print(f"- #{i['number']} {i['title'][:70]}  (updated {i['updated_at'][:10]})")
         print()
+    if a.landed and worst == 0:
+        done = plan_file.with_name(f"landed-{json.loads(plan_file.read_text())['workboard'][:7]}.json")
+        git("mv", "--", str(plan_file.relative_to(WORKTREE)), str(done.relative_to(WORKTREE)), cwd=WORKTREE)
+        git("commit", "-q", "-m", f"board: plan landed ({done.name})\n\nAgent: {AGENT}", cwd=WORKTREE)
+        print(f"plan landed: {done.relative_to(WORKTREE)}")
     return worst
 
 
@@ -514,8 +867,15 @@ def main(argv=None) -> int:
     s.add_argument("--source", action="append", help="pull only this source (repeatable)")
     s.add_argument("--sources", type=Path, default=None)
     s.add_argument("--max-items", type=int, default=150)
+    s.add_argument(
+        "--landed",
+        action="store_true",
+        help="the owner ran board/outbox/plan.json: its cards take GitHub's side on conflict",
+    )
     s2 = sub.add_parser("sources")
     s2.add_argument("--sources", type=Path, default=None)
+    s3 = sub.add_parser("plan")
+    s3.add_argument("--sources", type=Path, default=None)
     a = p.parse_args(argv)
     a.sources = a.sources or default_sources()
     try:
@@ -523,6 +883,8 @@ def main(argv=None) -> int:
             for src in load_sources(a.sources):
                 print(json.dumps({**src.__dict__, "mirror": src.mirror}))
             return 0
+        if a.cmd == "plan":
+            return cmd_plan(a)
         return cmd_pull(a)
     except RuntimeError as e:
         print(f"board: {e}", file=sys.stderr)

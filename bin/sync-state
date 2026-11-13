@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""sync-state: run a board plan's GitHub operations with the owner's own gh, on his laptop.
+
+  sync-state PLAN.json          show the plan, check every command, run nothing
+  sync-state PLAN.json --run    run it, asking before each command (y / n = stop / a = all)
+
+The plan (board/outbox/plan.json, written on the box by `board plan`) is a list of plain `gh`
+commands, each with a reason. This script adds nothing clever: it checks each command against the
+allowlist below, substitutes the URLs of issues created earlier in the same plan, and runs it.
+Progress goes to PLAN.json.done, so a run that stops can be resumed without repeating a command.
+
+Needs gh 2.80+ (issue create --type/--parent, issue edit --add-sub-issue, project item-edit
+--field/--value), logged in as the owner.
+"""
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# ---- the allowlist: what a plan may ask gh to do --------------------------------------------
+REPOS = {"duckdblabs/duckdb-internal"}  # repos the owner posts to through this script
+PROJECT = ("43", "duckdblabs", "PVT_kwDOBMFhrs4BGJwH")  # Engineering board: number, owner, id
+FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
+    ("issue", "create"): {
+        "-R": True,
+        "--title": True,
+        "--body-file": True,
+        "--type": True,
+        "--parent": True,
+        "--assignee": True,
+    },
+    ("issue", "edit"): {
+        "-R": True,
+        "--type": True,
+        "--add-assignee": True,
+        "--parent": True,
+        "--add-sub-issue": True,
+        "--body-file": True,
+    },
+    ("issue", "close"): {"-R": True, "--reason": True},
+    ("project", "item-add"): {"--owner": True, "--url": True},
+    ("project", "item-edit"): {"--project-id": True, "--url": True, "--field": True, "--value": True},
+}
+FIELDS = {"Status", "Subdomain", "Customer"}
+ISSUE_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)$")
+PLACEHOLDER = re.compile(r"^\{(local/[\w.-]+)\}$")
+
+
+def check(op: dict, captured: set) -> list:
+    """Problems with one operation; empty if it may run."""
+    argv, bad = op["gh"], []
+    sub = tuple(argv[:2])
+    if sub not in FLAGS:
+        return [f"gh {' '.join(sub)} is not allowed"]
+    allowed, i, pos, flags = FLAGS[sub], 2, [], {}
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-"):
+            if a not in allowed:
+                bad.append(f"flag {a} not allowed for gh {' '.join(sub)}")
+            flags.setdefault(a, []).append(argv[i + 1] if i + 1 < len(argv) else "")
+            i += 2
+        else:
+            pos.append(a)
+            i += 1
+
+    def ok_target(t):  # an issue of an allowed repo: number (with -R), URL, or a placeholder
+        if PLACEHOLDER.match(t):
+            return PLACEHOLDER.match(t).group(1) in captured
+        m = ISSUE_URL.match(t)
+        return bool(m and m.group(1) in REPOS) or (t.isdigit() and "-R" in flags)
+
+    if "-R" in flags and flags["-R"] != [r for r in flags["-R"] if r in REPOS]:
+        bad.append(f"repo {flags['-R']} not in {sorted(REPOS)}")
+    if sub[0] == "issue" and sub[1] != "create" and not (len(pos) == 1 and ok_target(pos[0])):
+        bad.append(f"target {pos} is not one issue of an allowed repo")
+    if sub == ("issue", "create") and (pos or "-R" not in flags):
+        bad.append("issue create needs -R and no positional arguments")
+    if "--body-file" in flags and flags["--body-file"] != ["-"] or ("--body-file" in flags) != ("stdin" in op):
+        bad.append("a body comes only from the plan (--body-file - with stdin)")
+    for v in flags.get("--parent", []) + flags.get("--add-sub-issue", []):
+        if not v.isdigit():
+            bad.append(f"parent/sub-issue {v!r} is not an issue number")
+    if sub[0] == "project":
+        if pos[:1] not in ([PROJECT[0]], []) or flags.get("--owner", [PROJECT[1]]) != [PROJECT[1]]:
+            bad.append("not the Engineering project")
+        if flags.get("--project-id", [PROJECT[2]]) != [PROJECT[2]]:
+            bad.append("not the Engineering project id")
+        if not all(ok_target(u) for u in flags.get("--url", [""])):
+            bad.append(f"url {flags.get('--url')} is not an issue of an allowed repo")
+        if sub[1] == "item-edit" and flags.get("--field", [""])[0] not in FIELDS:
+            bad.append(f"field {flags.get('--field')} not in {sorted(FIELDS)}")
+    if sub == ("issue", "close") and flags.get("--reason") not in (None, ["completed"], ["not planned"]):
+        bad.append("close reason must be completed or not planned")
+    return bad
+
+
+def gh(argv: list, stdin=None) -> str:
+    r = subprocess.run(["gh", *argv], input=stdin, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise SystemExit(f"gh failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--run"):
+        print(__doc__)
+        return 2
+    path, run = Path(sys.argv[1]), len(sys.argv) == 3
+    plan = json.loads(path.read_text())
+    state_path = path.with_name(path.name + ".done")
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"done": [], "urls": {}}
+    if state.get("workboard", plan["workboard"]) != plan["workboard"]:
+        raise SystemExit(f"{state_path} belongs to another plan; move it away first")
+    state["workboard"] = plan["workboard"]
+
+    captured, problems = set(state["urls"]), 0
+    print(f"plan from workboard {plan['workboard'][:7]}: {len(plan['ops'])} operations\n")
+    for i, op in enumerate(plan["ops"]):
+        bad = check(op, captured)
+        if op.get("capture"):
+            captured.add(op["capture"])
+        done = "done " if i in state["done"] else ""
+        print(f"{i + 1:2}. {done}{op['why']}\n    gh {' '.join(op['gh'])}{'  < stdin' if 'stdin' in op else ''}")
+        for b in bad:
+            print(f"    REFUSED: {b}")
+        problems += len(bad)
+    for m in plan.get("manual", []):
+        print(f"by hand: {m}")
+    for n in plan.get("notes", []):
+        print(f"note: {n}")
+    if problems:
+        print(f"\n{problems} problem(s): nothing runs.")
+        return 1
+    if not run:
+        print("\nall commands pass the allowlist; run with --run to post.")
+        return 0
+
+    ask = True
+    for i, op in enumerate(plan["ops"]):
+        if i in state["done"]:
+            continue
+        argv = [PLACEHOLDER.sub(lambda m: state["urls"][m.group(1)], a) for a in op["gh"]]
+        print(f"\n{i + 1}. {op['why']}\n   gh {' '.join(argv)}")
+        if "stdin" in op:
+            print("   --- body ---\n   " + op["stdin"].replace("\n", "\n   ") + "\n   ------------")
+        if op.get("expect"):
+            e = op["expect"]
+            now = gh(["issue", "view", str(e["number"]), "-R", e["repo"], "--json", "body", "-q", ".body"])
+            if hashlib.sha256(now.rstrip().encode()).hexdigest() != e["body_sha256"]:
+                raise SystemExit("   the issue body changed since the plan was made: stop (pull again on the box)")
+        if ask:
+            answer = input("   run? [y/n/a] ").strip().lower()
+            if answer == "a":
+                ask = False
+            elif answer != "y":
+                print("stopped.")
+                break
+        out = gh(argv, op.get("stdin"))
+        if op.get("capture"):
+            url = out.splitlines()[-1].strip()
+            if not ISSUE_URL.match(url):
+                raise SystemExit(f"   issue create did not print an issue URL: {out!r}")
+            state["urls"][op["capture"]] = url
+            print(f"   -> {url}")
+        state["done"].append(i)
+        state_path.write_text(json.dumps(state, indent=1) + "\n")
+    print(f"\n{len(state['done'])}/{len(plan['ops'])} done; progress in {state_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
