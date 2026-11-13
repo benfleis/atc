@@ -105,62 +105,101 @@ def main():
     with redirect_stdout(buf):
         code = b.main(["pull", "--dry-run", "--out", str(out)])
     text = buf.getvalue()
-    check("main: exit 0, cards written", code == 0 and len(list(out.glob("*.md"))) == 5)
+    cards = sorted(str(c.relative_to(out)) for c in out.rglob("*.md"))
+    check(
+        "dry-run: exit 0, 5 cards under board/<owner>/<repo>/",
+        code == 0 and len(cards) == 5 and all(c.startswith(f"board/{R}/issue-") for c in cards),
+    )
+    check("dry-run: file name issue-<N>--<slug>.md", f"board/{R}/issue-2--epic-a.md" in cards)
     check("tree: project root with epic under it", "- #1 Project: Proj" in text and "  - #2 Epic: Epic A" in text)
     check("dropped refs reported", "#99 named in #2" in text)
-    card = (out / "epic-a.md").read_text()
-    check("card header", "Id: epic-a" in card and f"Board: github:{R}#2" in card and "Status: Owned" in card)
+    card = (out / f"board/{R}/issue-2--epic-a.md").read_text()
+    check("card header", f"Board: github:{R}#2" in card and "Status: Owned" in card and "Id:" not in card)
     check(
-        "card children", "card:sub-task (task, sub-issue)" in card and "card:task-named (task, named in body)" in card
+        "card children as github refs",
+        f"github:{R}#5 (task, sub-issue)" in card and f"github:{R}#3 (task, named in body)" in card,
     )
     check("card keeps the remote body", "tasks #3, community PR #99" in card)
-    # --import into a throwaway task-notes repo: cards committed on main, same tree on the mirror
+
+    # real pull into a throwaway task-notes repo: mirror branch + merge into workboard, main untouched
     import os
     import subprocess
 
-    repo = Path(tempfile.mkdtemp()) / "tasks"
+    base = Path(tempfile.mkdtemp())
+    repo = base / "tasks"
     repo.mkdir()
-    sh = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout
-    sh("init", "-q", "-b", "main")
-    sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
-    os.environ.update(
-        {
-            "TASKS_DIR": str(repo),
-            "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@t",
-            "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@t",
-        }
-    )
-    b.TASKS = repo
-    with redirect_stdout(io.StringIO()):
-        code = b.main(["pull", "--import"])
-    files = sorted(sh("ls-files", "board").split())
-    mirror = sorted(sh("ls-tree", "-r", "--name-only", "remote/duckdb-internal").split())
-    check("import: exit 0, 5 cards committed on main", code == 0 and len(files) == 5)
-    check(
-        "import: mirror branch holds the same tree",
-        mirror == files and sh("rev-parse", "HEAD:board") == sh("rev-parse", "remote/duckdb-internal:board"),
-    )
-    check("import: commit carries the agent trailer", "Agent: WORKFLOW" in sh("log", "-1", "--format=%B"))
-    anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", "remote/duckdb-internal", "HEAD"], check=False
-    )
-    check("import: mirror is not in main's history", anc.returncode == 1)
-    check(
-        "import: HEAD still on main, worktree clean",
-        sh("rev-parse", "--abbrev-ref", "HEAD").strip() == "main" and sh("status", "--porcelain") == "",
-    )
-    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-        code = b.main(["pull", "--import"])
-    check("import twice refused", code == 2)
 
-    try:
-        with redirect_stderr(io.StringIO()):
-            b.main(["pull"])
-        check("pull without --dry-run refused", False)
-    except SystemExit as e:
-        check("pull without --dry-run refused", e.code == 2)
+    def sh(*a, cwd=repo, check=True):
+        return subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True, check=check).stdout
+
+    os.environ.update(
+        {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    )
+    sh("init", "-q", "-b", "main")
+    sh("commit", "-q", "--allow-empty", "-m", "init")
+    main0 = sh("rev-parse", "main").strip()
+    b.TASKS, b.WORKTREE = repo, base / "workboard"
+    wt = b.WORKTREE
+
+    def pull():
+        o, e = io.StringIO(), io.StringIO()
+        with redirect_stdout(o), redirect_stderr(e):
+            c = b.main(["pull"])
+        return c, o.getvalue(), e.getvalue()
+
+    code, o, e = pull()
+    check("pull: exit 0", code == 0)
+    check("pull: main untouched", sh("rev-parse", "main").strip() == main0 and sh("status", "--porcelain") == "")
+    check(
+        "pull: workboard worktree on branch workboard",
+        sh("rev-parse", "--abbrev-ref", "HEAD", cwd=wt).strip() == "workboard",
+    )
+    wt_files = sorted(sh("ls-files", "board", cwd=wt).split())
+    mirror = sorted(sh("ls-tree", "-r", "--name-only", "remote/duckdb-internal").split())
+    check("pull: workboard has the mirror's cards", wt_files == mirror and len(mirror) == 5)
+    check(
+        "pull: merge commit with two parents and the trailer",
+        len(sh("log", "-1", "--format=%P", cwd=wt).split()) == 2
+        and "Agent: WORKBOARD" in sh("log", "-1", "--format=%B", cwd=wt),
+    )
+
+    code, o, e = pull()
+    check(
+        "second pull, nothing changed: no new mirror commit",
+        code == 0 and "no change" in o and sh("rev-list", "--count", "remote/duckdb-internal").strip() == "1",
+    )
+
+    # a local edit to one card, a remote edit to another: both kept
+    p2 = wt / f"board/{R}/issue-2--epic-a.md"
+    p2.write_text(p2.read_text().replace("(local; written by the owner or the agents)", "Local tl;dr."))
+    sh("commit", "-qam", "local tl;dr", cwd=wt)
+    data[5]["body"] = "remote edit"
+    data[5]["title"] = "Sub task renamed"
+    code, o, e = pull()
+    p5 = wt / f"board/{R}/issue-5--sub-task.md"
+    check(
+        "remote edit merged, local edit kept, slug kept after a rename",
+        code == 0
+        and "remote edit" in p5.read_text()
+        and "Local tl;dr." in p2.read_text()
+        and "# Sub task renamed" in p5.read_text(),
+    )
+
+    # both sides change the same lines: merge aborted, reported, workboard unchanged
+    p5.write_text(p5.read_text().replace("remote edit", "local edit"))
+    sh("commit", "-qam", "local body edit", cwd=wt)
+    head = sh("rev-parse", "HEAD", cwd=wt)
+    data[5]["body"] = "another remote edit"
+    code, o, e = pull()
+    check(
+        "conflict: exit 3, file named, workboard unchanged and clean",
+        code == 3
+        and "issue-5--sub-task.md" in e
+        and sh("rev-parse", "HEAD", cwd=wt) == head
+        and sh("status", "--porcelain", cwd=wt) == "",
+    )
+    code, o, e = pull()
+    check("the unmerged pull stays pending: the next pull reports it again", code == 3 and "no change" in o)
 
     print(f"{COUNT[0]} checks, {len(FAILS)} failed" if FAILS else f"{COUNT[0]} checks, all ok")
     return 1 if FAILS else 0

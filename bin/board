@@ -3,7 +3,7 @@
 items on the Engineering board, rendered as cards.
 
   board pull --dry-run [--out DIR] [--max-items N]
-  board pull --import [--max-items N]
+  board pull [--max-items N]
 
 --dry-run (the only mode so far): read the board through gh-benfleis-ro, write one card per
 item to DIR (default /opt/workspace/src/scratchpad/workflow-design/pull-dry-run), print the tree
@@ -13,10 +13,14 @@ Scope: open issues in duckdblabs/duckdb-internal assigned to $BOARD_USER (defaul
 from each ownership issue (Component / Project) and Epic, its children: sub-issues, and issues
 of the same repo named in its body. Mentions: `involves:` the user, open, not in the tree.
 
---import (first pull only): write the cards to $TASKS_DIR/board/ and commit them there (atc
-commit, by path), and record the same tree as the board as last seen on the branch
-remote/duckdb-internal of the task-notes repo (plumbing only: no checkout, no merge, nothing
-pushed). Refuses if board/ exists; later pulls merge against that branch (not built yet).
+Without --dry-run: render the cards, commit them as the board as last seen on the branch
+remote/duckdb-internal of the task-notes repo (plumbing: temporary index, commit-tree,
+update-ref; nothing checked out, nothing pushed), then merge that branch into the long-running
+branch `workboard` in its own worktree ($BOARD_WORKTREE, default /opt/workspace/state/workboard).
+main is never touched. A merge conflict is aborted and reported; resolving it is the owner's.
+
+Layout (under board/): <owner>/<repo>/issue-<N>--<slug>.md for an issue; local/<slug>.md for a
+card with no issue yet. The slug is fixed when the card is first written.
 
 This script never sees the token: every GitHub read is a gh-benfleis-ro call.
 """
@@ -25,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -101,14 +106,13 @@ def ref(repo: str, n: int) -> str:
     return f"github:{repo}#{n}"
 
 
-def render(issue: dict, ids: dict, children: list, prs: list) -> str:
+def render(issue: dict, children: list, prs: list) -> str:
     f = board_fields(issue)
     typ = (issue.get("issueType") or {}).get("name")
     parent = issue.get("parent")
     lines = [
         f"# {issue['title']}",
         "",
-        f"Id: {ids[issue['number']]}",
         f"Type: {(typ or 'task').lower()}",
         f"Board: {ref(REPO, issue['number'])}",
         f"Status: {f.get('Status') or '-'}",
@@ -120,10 +124,7 @@ def render(issue: dict, ids: dict, children: list, prs: list) -> str:
     if issue.get("assignees"):
         lines.append("Assignees: " + ", ".join(issue["assignees"]))
     if parent:
-        pid = ids.get(parent["number"]) if parent["repository"]["nameWithOwner"] == REPO else None
-        lines.append(
-            f"Parent: {'card:' + pid if pid else ref(parent['repository']['nameWithOwner'], parent['number'])}"
-        )
+        lines.append(f"Parent: {ref(parent['repository']['nameWithOwner'], parent['number'])}")
     if prs:
         lines.append("PRs: " + ", ".join(ref(r, n) for r, n in prs))
     lines.append(f"Updated: {issue['updatedAt']}   State: {issue['state'].lower()}")
@@ -131,11 +132,10 @@ def render(issue: dict, ids: dict, children: list, prs: list) -> str:
     if children:
         lines += ["## Children", ""]
         for c in children:
-            cid = ids.get(c["number"])
             ctype = ((c.get("issueType") or {}).get("name") or "task").lower()
             mark = "x" if c["state"] == "CLOSED" else " "
             how = c.get("_how", "")
-            name = f"card:{cid}" if cid else ref(REPO, c["number"])
+            name = ref(REPO, c["number"])
             lines.append(f"- [{mark}] {name} ({ctype}{', ' + how if how else ''}) {c['title']}")
         lines.append("")
     lines += [
@@ -212,61 +212,120 @@ def prs_of(issue: dict):
 
 
 TASKS = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
-ATC = os.environ.get("BOARD_ATC", str(HERE / "atc"))
-AGENT = os.environ.get("TASKS_AGENT", "WORKFLOW")
+WORKTREE = Path(os.environ.get("BOARD_WORKTREE", "/opt/workspace/state/workboard"))
+AGENT = os.environ.get("TASKS_AGENT", "WORKBOARD")
 MIRROR = "refs/heads/remote/duckdb-internal"
+BRANCH = "workboard"
 
 
-def git(*args, env=None, input=None):
+def git(*args, env=None, cwd=None, check=True):
     r = subprocess.run(
-        ["git", "-C", str(TASKS), *args],
+        ["git", "-C", str(cwd or TASKS), *args],
         capture_output=True,
         text=True,
-        input=input,
         env={**os.environ, **(env or {})},
         check=False,
     )
-    if r.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
     return r.stdout.strip()
 
 
-def record_import(cards: list, count: int) -> None:
-    """Commit the cards on main (atc commit, by path) and the same tree on the mirror branch."""
-    rel = [str(c.relative_to(TASKS)) for c in cards]
-    msg = f"chore(board): import {count} cards from duckdblabs/projects/43 (first pull)"
-    r = subprocess.run([ATC, "commit", *rel, "-m", msg, "--as", AGENT], capture_output=True, text=True, check=False)
-    if r.returncode != 0:
-        raise RuntimeError(f"atc commit: {r.stderr.strip() or r.stdout.strip()}")
-    print(r.stdout.strip())
+def card_path(n: int, title: str) -> str:
+    return f"board/{REPO}/issue-{n}--{slug(title, set())}.md"
+
+
+def existing_paths() -> dict:
+    """Issue number -> path already used on the mirror (slugs stay as first written)."""
+    out = {}
     if _ref_exists():
-        raise RuntimeError(f"{MIRROR} exists already")
-    with tempfile.TemporaryDirectory() as tmp:
-        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        git("read-tree", "--empty", env=env)
-        for c, path in zip(cards, rel):
-            blob = git("hash-object", "-w", str(c))
-            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
-        tree = git("write-tree", env=env)
-    commit = git(
-        "commit-tree", tree, "-m", f"board: duckdblabs/projects/43 as last seen ({count} items)\n\nAgent: {AGENT}"
-    )
-    git("update-ref", MIRROR, commit, "")  # "" = must not exist yet
-    print(f"{commit[:7]} {MIRROR}")
+        for path in git("ls-tree", "-r", "--name-only", MIRROR).splitlines():
+            m = re.match(rf"board/{re.escape(REPO)}/issue-(\d+)--.*\.md$", path)
+            if m:
+                out[int(m.group(1))] = path
+    return out
 
 
 def _ref_exists() -> bool:
-    r = subprocess.run(["git", "-C", str(TASKS), "show-ref", "--verify", "--quiet", MIRROR], check=False)
+    return (
+        subprocess.run(["git", "-C", str(TASKS), "show-ref", "--verify", "--quiet", MIRROR], check=False).returncode
+        == 0
+    )
+
+
+def record_mirror(files: dict, count: int):
+    """Commit {path: text} as the next mirror commit; returns its sha, or None if unchanged."""
+    parent = git("rev-parse", MIRROR) if _ref_exists() else None
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("read-tree", "--empty", env=env)
+        for path, text in sorted(files.items()):
+            blob = subprocess.run(
+                ["git", "-C", str(TASKS), "hash-object", "-w", "--stdin"],
+                input=text,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+        tree = git("write-tree", env=env)
+    if parent and git("rev-parse", parent + "^{tree}") == tree:
+        return None
+    msg = f"board: duckdblabs/projects/43 as last seen ({count} items)\n\nAgent: {AGENT}"
+    commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", msg)
+    git("update-ref", MIRROR, commit, parent or "")  # fails if someone moved it meanwhile
+    return commit
+
+
+def ensure_worktree() -> None:
+    if (WORKTREE / ".git").exists():
+        return
+    has_branch = (
+        subprocess.run(
+            ["git", "-C", str(TASKS), "show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"], check=False
+        ).returncode
+        == 0
+    )
+    if not has_branch:
+        git("branch", BRANCH, "main")
+    git("worktree", "add", str(WORKTREE), BRANCH)
+
+
+def merged_already() -> bool:
+    """True if workboard already holds the mirror tip (a pull with no news, nothing pending)."""
+    if not (WORKTREE / ".git").exists():
+        return False
+    r = subprocess.run(["git", "-C", str(TASKS), "merge-base", "--is-ancestor", MIRROR, BRANCH], check=False)
     return r.returncode == 0
+
+
+def merge_mirror(count: int) -> int:
+    ensure_worktree()
+    if git("status", "--porcelain", cwd=WORKTREE):
+        raise RuntimeError(f"{WORKTREE} has uncommitted changes; commit or stash them first")
+    msg = f"chore(board): merge the pull of duckdblabs/projects/43 ({count} items)\n\nAgent: {AGENT}"
+    r = subprocess.run(
+        ["git", "-C", str(WORKTREE), "merge", "--no-ff", "--allow-unrelated-histories", "-m", msg, MIRROR],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode == 0:
+        print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {MIRROR} into {BRANCH}")
+        return 0
+    conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=WORKTREE, check=False)
+    git("merge", "--abort", cwd=WORKTREE, check=False)
+    print(f"board: merge into {BRANCH} conflicts; aborted, nothing changed on {BRANCH}:", file=sys.stderr)
+    for f in conflicts.splitlines():
+        print(f"  {f}", file=sys.stderr)
+    return 3
 
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("pull")
-    mode = s.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="cards to --out, nothing else")
-    mode.add_argument("--import", dest="do_import", action="store_true", help="first pull into $TASKS_DIR/board/")
+    s.add_argument("--dry-run", action="store_true", help="cards to --out, nothing else")
     s.add_argument("--out", type=Path, default=DEFAULT_OUT)
     s.add_argument("--max-items", type=int, default=150)
     a = p.parse_args(argv)
@@ -277,27 +336,30 @@ def main(argv=None) -> int:
         print(f"board: {e}", file=sys.stderr)
         return 1
 
-    taken, ids = set(), {}
-    for n in sorted(issues, key=lambda n: (TYPE_ORDER.get((issues[n].get("issueType") or {}).get("name"), 4), n)):
-        ids[n] = slug(issues[n]["title"], taken)
-    if a.do_import:
-        a.out = TASKS / "board"
-        if a.out.exists():
-            print(f"board: {a.out} exists; --import is for the first pull only", file=sys.stderr)
-            return 2
-    a.out.mkdir(parents=True, exist_ok=True)
-    for old in a.out.glob("*.md"):
-        old.unlink()
+    known = {} if a.dry_run else existing_paths()
+    paths = {n: known.get(n) or card_path(n, issues[n]["title"]) for n in issues}
     kids = {n: children_of(i, issues) for n, i in issues.items()}
-    for n, issue in issues.items():
-        (a.out / f"{ids[n]}.md").write_text(render(issue, ids, kids[n], prs_of(issue)))
+    files = {paths[n]: render(issue, kids[n], prs_of(issue)) for n, issue in issues.items()}
 
-    if a.do_import:
+    if a.dry_run:
+        root = a.out
+        if (root / "board").exists():
+            shutil.rmtree(root / "board")
+        for path, text in files.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        where = root
+    else:
         try:
-            record_import(sorted(a.out.glob("*.md")), len(issues))
+            commit = record_mirror(files, len(issues))
+            print(f"{commit[:7]} {MIRROR}" if commit else f"no change on {MIRROR}")
+            code = 0 if merged_already() else merge_mirror(len(issues))
         except RuntimeError as e:
             print(f"board: {e}", file=sys.stderr)
             return 1
+        if code:
+            return code
+        where = WORKTREE
 
     # tree: roots are items whose parent (sub-issue or body ref) is not in the set
     has_parent = {c["number"] for cs in kids.values() for c in cs if c["number"] in issues}
@@ -311,7 +373,8 @@ def main(argv=None) -> int:
         typ = (i.get("issueType") or {}).get("name") or "task"
         state = "" if i["state"] == "OPEN" else " [closed]"
         again = " (above)" if n in shown else ""
-        print(f"{'  ' * depth}- #{n} {typ}: {i['title'][:60]}  [{f.get('Status', '-')}]{state}  -> {ids[n]}.md{again}")
+        name = paths[n].rsplit("/", 1)[1]
+        print(f"{'  ' * depth}- #{n} {typ}: {i['title'][:60]}  [{f.get('Status', '-')}]{state}  {name}{again}")
         if n in shown:
             return
         shown.add(n)
@@ -319,7 +382,8 @@ def main(argv=None) -> int:
             if c["number"] in issues:
                 show(c["number"], depth + 1)
 
-    print(f"# board pull --dry-run: {len(issues)} items, cards in {a.out}\n")
+    mode = "--dry-run" if a.dry_run else ""
+    print(f"# board pull {mode}: {len(issues)} items, cards in {where}/board\n")
     for n in roots:
         show(n, 0)
     if dropped:
