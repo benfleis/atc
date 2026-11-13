@@ -287,7 +287,9 @@ def main():
             f"pull: mirror remote/{src.repo} holds only its repo's cards",
             mirror and all(p.startswith(f"board/{src.repo}/") for p in mirror),
         )
-    check("pull: workboard holds both sources", len(sh("ls-files", "board", cwd=wt).split()) == 6)
+    inbox_json = sh("show", f"remote/{R}:board/{R}/inbox.json")
+    check("pull: the mirror records the inbox hits", '"number": 77' in inbox_json and '"updated_at"' in inbox_json)
+    check("pull: workboard holds both sources", len(sh("ls-files", "board/*.md", cwd=wt).split()) == 6)
     check(
         "pull: one merge per source, with the trailer",
         sh("log", "--merges", "--format=%s", cwd=wt).count("merge the pull of") == 2

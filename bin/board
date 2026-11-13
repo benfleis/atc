@@ -823,6 +823,9 @@ def cmd_pull(a) -> int:
         paths = {n: known.get(n) or f"board/{src.repo}/issue-{n}--{slug(issues[n]['title'])}.md" for n in issues}
         kids = {n: children_of(src, i, issues) for n, i in issues.items()}
         files = {paths[n]: render(src, issue, kids[n], prs_of(src, issue)) for n, issue in issues.items()}
+        if src.inbox:  # the inbox hits, for `board changes` (read from the mirror tip)
+            hits = [{"number": i["number"], "title": i["title"], "updated_at": i["updated_at"]} for i in inbox]
+            files[f"board/{src.repo}/inbox.json"] = json.dumps(sorted(hits, key=lambda h: h["number"]), indent=1) + "\n"
 
         print(
             f"## {src.name}: {src.repo} ({src.visibility}; read {src.reader}, write {src.writer}), {len(issues)} items\n"
