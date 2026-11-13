@@ -7,6 +7,10 @@ GitHub issues, from every source in board/sources.toml, as one card file per iss
   board sources [--sources FILE]            print the sources as read
   board plan [--sources FILE]               write board/outbox/plan.json: the GitHub operations
                                             that take workboard's card changes upward
+  board changes [--json] [--card PATH]... [--diff]
+  board seen (--card PATH... | --all) [--inbox]
+                                            per card since last seen: incoming, outgoing,
+                                            pending/conflict, unseen (offline; bin/board_changes.py)
 
 Per source (sources.toml): its scope searches, and for a source with `follow = true` the
 children of its ownership issues and epics (sub-issues, and same-repo issues named in their
@@ -858,6 +862,16 @@ def cmd_pull(a) -> int:
     return worst
 
 
+def _changes():
+    """bin/board_changes.py (`board changes`, `board seen`), beside this script."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("board_changes", HERE / "board_changes.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -876,9 +890,13 @@ def main(argv=None) -> int:
     s2.add_argument("--sources", type=Path, default=None)
     s3 = sub.add_parser("plan")
     s3.add_argument("--sources", type=Path, default=None)
+    changes = _changes()
+    changes.add_parsers(sub)
     a = p.parse_args(argv)
     a.sources = a.sources or default_sources()
     try:
+        if a.cmd in ("changes", "seen"):
+            return changes.run(sys.modules[__name__], a)
         if a.cmd == "sources":
             for src in load_sources(a.sources):
                 print(json.dumps({**src.__dict__, "mirror": src.mirror}))
