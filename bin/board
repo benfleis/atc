@@ -3,6 +3,7 @@
 items on the Engineering board, rendered as cards.
 
   board pull --dry-run [--out DIR] [--max-items N]
+  board pull --import [--max-items N]
 
 --dry-run (the only mode so far): read the board through gh-benfleis-ro, write one card per
 item to DIR (default /opt/workspace/src/scratchpad/workflow-design/pull-dry-run), print the tree
@@ -11,6 +12,11 @@ and the mentions inbox. No commit, no branch, no write anywhere but DIR.
 Scope: open issues in duckdblabs/duckdb-internal assigned to $BOARD_USER (default benfleis);
 from each ownership issue (Component / Project) and Epic, its children: sub-issues, and issues
 of the same repo named in its body. Mentions: `involves:` the user, open, not in the tree.
+
+--import (first pull only): write the cards to $TASKS_DIR/board/ and commit them there (atc
+commit, by path), and record the same tree as the board as last seen on the branch
+remote/duckdb-internal of the task-notes repo (plumbing only: no checkout, no merge, nothing
+pushed). Refuses if board/ exists; later pulls merge against that branch (not built yet).
 
 This script never sees the token: every GitHub read is a gh-benfleis-ro call.
 """
@@ -21,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -204,11 +211,62 @@ def prs_of(issue: dict):
     return [(r, n) for r, n, kind in body_refs(issue.get("body")) if kind == "pull" or (kind == "ref" and r != REPO)]
 
 
+TASKS = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
+ATC = os.environ.get("BOARD_ATC", str(HERE / "atc"))
+AGENT = os.environ.get("TASKS_AGENT", "WORKFLOW")
+MIRROR = "refs/heads/remote/duckdb-internal"
+
+
+def git(*args, env=None, input=None):
+    r = subprocess.run(
+        ["git", "-C", str(TASKS), *args],
+        capture_output=True,
+        text=True,
+        input=input,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def record_import(cards: list, count: int) -> None:
+    """Commit the cards on main (atc commit, by path) and the same tree on the mirror branch."""
+    rel = [str(c.relative_to(TASKS)) for c in cards]
+    msg = f"chore(board): import {count} cards from duckdblabs/projects/43 (first pull)"
+    r = subprocess.run([ATC, "commit", *rel, "-m", msg, "--as", AGENT], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"atc commit: {r.stderr.strip() or r.stdout.strip()}")
+    print(r.stdout.strip())
+    if _ref_exists():
+        raise RuntimeError(f"{MIRROR} exists already")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("read-tree", "--empty", env=env)
+        for c, path in zip(cards, rel):
+            blob = git("hash-object", "-w", str(c))
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+        tree = git("write-tree", env=env)
+    commit = git(
+        "commit-tree", tree, "-m", f"board: duckdblabs/projects/43 as last seen ({count} items)\n\nAgent: {AGENT}"
+    )
+    git("update-ref", MIRROR, commit, "")  # "" = must not exist yet
+    print(f"{commit[:7]} {MIRROR}")
+
+
+def _ref_exists() -> bool:
+    r = subprocess.run(["git", "-C", str(TASKS), "show-ref", "--verify", "--quiet", MIRROR], check=False)
+    return r.returncode == 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("pull")
-    s.add_argument("--dry-run", action="store_true", required=True, help="the only mode so far")
+    mode = s.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="cards to --out, nothing else")
+    mode.add_argument("--import", dest="do_import", action="store_true", help="first pull into $TASKS_DIR/board/")
     s.add_argument("--out", type=Path, default=DEFAULT_OUT)
     s.add_argument("--max-items", type=int, default=150)
     a = p.parse_args(argv)
@@ -222,12 +280,24 @@ def main(argv=None) -> int:
     taken, ids = set(), {}
     for n in sorted(issues, key=lambda n: (TYPE_ORDER.get((issues[n].get("issueType") or {}).get("name"), 4), n)):
         ids[n] = slug(issues[n]["title"], taken)
+    if a.do_import:
+        a.out = TASKS / "board"
+        if a.out.exists():
+            print(f"board: {a.out} exists; --import is for the first pull only", file=sys.stderr)
+            return 2
     a.out.mkdir(parents=True, exist_ok=True)
     for old in a.out.glob("*.md"):
         old.unlink()
     kids = {n: children_of(i, issues) for n, i in issues.items()}
     for n, issue in issues.items():
         (a.out / f"{ids[n]}.md").write_text(render(issue, ids, kids[n], prs_of(issue)))
+
+    if a.do_import:
+        try:
+            record_import(sorted(a.out.glob("*.md")), len(issues))
+        except RuntimeError as e:
+            print(f"board: {e}", file=sys.stderr)
+            return 1
 
     # tree: roots are items whose parent (sub-issue or body ref) is not in the set
     has_parent = {c["number"] for cs in kids.values() for c in cs if c["number"] in issues}

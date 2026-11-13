@@ -114,6 +114,47 @@ def main():
         "card children", "card:sub-task (task, sub-issue)" in card and "card:task-named (task, named in body)" in card
     )
     check("card keeps the remote body", "tasks #3, community PR #99" in card)
+    # --import into a throwaway task-notes repo: cards committed on main, same tree on the mirror
+    import os
+    import subprocess
+
+    repo = Path(tempfile.mkdtemp()) / "tasks"
+    repo.mkdir()
+    sh = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout
+    sh("init", "-q", "-b", "main")
+    sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+    os.environ.update(
+        {
+            "TASKS_DIR": str(repo),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+    )
+    b.TASKS = repo
+    with redirect_stdout(io.StringIO()):
+        code = b.main(["pull", "--import"])
+    files = sorted(sh("ls-files", "board").split())
+    mirror = sorted(sh("ls-tree", "-r", "--name-only", "remote/duckdb-internal").split())
+    check("import: exit 0, 5 cards committed on main", code == 0 and len(files) == 5)
+    check(
+        "import: mirror branch holds the same tree",
+        mirror == files and sh("rev-parse", "HEAD:board") == sh("rev-parse", "remote/duckdb-internal:board"),
+    )
+    check("import: commit carries the agent trailer", "Agent: WORKFLOW" in sh("log", "-1", "--format=%B"))
+    anc = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", "remote/duckdb-internal", "HEAD"], check=False
+    )
+    check("import: mirror is not in main's history", anc.returncode == 1)
+    check(
+        "import: HEAD still on main, worktree clean",
+        sh("rev-parse", "--abbrev-ref", "HEAD").strip() == "main" and sh("status", "--porcelain") == "",
+    )
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        code = b.main(["pull", "--import"])
+    check("import twice refused", code == 2)
+
     try:
         with redirect_stderr(io.StringIO()):
             b.main(["pull"])
