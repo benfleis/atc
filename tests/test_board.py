@@ -23,12 +23,13 @@ AZ = "duckdb/duckdb-azure"
 
 SOURCES = f"""
 user = "me"
+reader = "gh-benfleis-ro"
 
 [[source]]
 name = "internal"
 repo = "{R}"
 project = "duckdblabs/43"
-reader = "gh-benfleis-ro"
+writer = "laptop:gh"
 visibility = "org"
 push = "owner"
 scope = ["is:open assignee:{{user}}"]
@@ -39,7 +40,7 @@ inbox = ["is:open involves:{{user}}"]
 [[source]]
 name = "azure"
 repo = "{AZ}"
-reader = "gh-benfleis-ro"
+writer = "laptop:gh"
 visibility = "public"
 push = "owner"
 scope = ["is:issue is:open assignee:{{user}}"]
@@ -125,8 +126,18 @@ def main():
         "sources: project parsed, mirror per repo",
         srcs[0].project == ("duckdblabs", 43) and srcs[1].mirror == f"refs/heads/remote/{AZ}",
     )
+    check("sources: top-level reader is the default", all(x.reader == "gh-benfleis-ro" for x in srcs))
+    check("sources: writer kept", [x.writer for x in srcs] == ["laptop:gh", "laptop:gh"])
+    sf2 = tmp / "over.toml"
+    sf2.write_text(SOURCES.replace('name = "azure"', 'name = "azure"\nreader = "gh-benomatic42-ro"'))
+    check(
+        "sources: per-source reader overrides",
+        [x.reader for x in b.load_sources(sf2)] == ["gh-benfleis-ro", "gh-benomatic42-ro"],
+    )
     for bad, why in (
         ('reader = "gh-benomatic42"', "a read-write wrapper as reader"),
+        ('writer = "gh-benfleis-ro"', "a read-only guard as writer"),
+        ('writer = "gh-benomatic42"', "a bot writer with push = owner"),
         ('push = "anyone"', "unknown push policy"),
         ('visibility = "world"', "unknown visibility"),
         ('repo = "not-a-repo"', "bad repo"),
@@ -141,6 +152,10 @@ def main():
             check(f"sources refuse {why}", False)
         except RuntimeError:
             check(f"sources refuse {why}", True)
+    sf2.write_text("\n".join(x for x in SOURCES.splitlines() if not x.startswith("writer =")))
+    check("sources refuse a source without writer", _raises(lambda: b.load_sources(sf2)))
+    sf2.write_text("\n".join(x for x in SOURCES.splitlines() if not x.startswith("reader =")))
+    check("sources refuse no reader at all (no default, no override)", _raises(lambda: b.load_sources(sf2)))
     sf2.write_text(SOURCES.replace('name = "azure"', 'name = "internal"'))
     try:
         b.load_sources(sf2)

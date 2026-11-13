@@ -56,6 +56,8 @@ OWNERSHIP = {"Project", "Component"}
 TYPE_ORDER = {"Project": 0, "Component": 1, "Epic": 2, "Proposal": 3, None: 4}
 READERS = {"gh-benfleis-ro", "gh-benomatic42-ro"}  # read-only guards only
 PUSH = {"owner", "bot"}
+# writer -> the push policy it implies. sync-state posts through the writer; the pull never does.
+WRITERS = {"laptop:gh": "owner", "gh-benomatic42": "bot"}
 VISIBILITY = {"org", "public", "private"}
 
 
@@ -67,6 +69,7 @@ class Source:
     name: str
     repo: str
     reader: str
+    writer: str
     visibility: str
     push: str
     scope: list
@@ -91,7 +94,8 @@ def load_sources(path: Path, user: str | None = None) -> list:
     out, names = [], set()
     for raw in data.get("source", []):
         name = raw.get("name")
-        missing = [k for k in ("name", "repo", "reader", "visibility", "push", "scope") if k not in raw]
+        raw = {"reader": data.get("reader"), **raw}  # top-level reader = the default for every source
+        missing = [k for k in ("name", "repo", "reader", "writer", "visibility", "push", "scope") if not raw.get(k)]
         if missing:
             raise RuntimeError(f"source {name or '?'}: missing {', '.join(missing)}")
         if name in names:
@@ -103,6 +107,10 @@ def load_sources(path: Path, user: str | None = None) -> list:
             raise RuntimeError(f"source {name}: reader must be one of {sorted(READERS)} (read-only guards)")
         if raw["push"] not in PUSH:
             raise RuntimeError(f"source {name}: push must be one of {sorted(PUSH)}")
+        if raw["writer"] not in WRITERS:
+            raise RuntimeError(f"source {name}: writer must be one of {sorted(WRITERS)}")
+        if WRITERS[raw["writer"]] != raw["push"]:
+            raise RuntimeError(f"source {name}: writer {raw['writer']} does not match push = {raw['push']}")
         if raw["visibility"] not in VISIBILITY:
             raise RuntimeError(f"source {name}: visibility must be one of {sorted(VISIBILITY)}")
         project = None
@@ -120,6 +128,7 @@ def load_sources(path: Path, user: str | None = None) -> list:
                 name=name,
                 repo=raw["repo"],
                 reader=raw["reader"],
+                writer=raw["writer"],
                 visibility=raw["visibility"],
                 push=raw["push"],
                 scope=sub(raw["scope"]),
@@ -465,7 +474,9 @@ def cmd_pull(a) -> int:
         kids = {n: children_of(src, i, issues) for n, i in issues.items()}
         files = {paths[n]: render(src, issue, kids[n], prs_of(src, issue)) for n, issue in issues.items()}
 
-        print(f"## {src.name}: {src.repo} ({src.visibility}, push: {src.push}), {len(issues)} items\n")
+        print(
+            f"## {src.name}: {src.repo} ({src.visibility}; read {src.reader}, write {src.writer}), {len(issues)} items\n"
+        )
         if a.dry_run:
             root = a.out / "board" / src.repo
             if root.exists():
