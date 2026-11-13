@@ -194,6 +194,7 @@ def run_main(mod, argv):
 
 def main():
     tmp = Path(tempfile.mkdtemp())
+    os.environ["SYNC_STATE_DIR"] = str(Path(tempfile.mkdtemp()) / "sync-state")
     os.environ.update(
         {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
     )
@@ -284,16 +285,16 @@ def main():
     laptop_plan = tmp / "laptop" / "plan.json"
     laptop_plan.parent.mkdir()
     laptop_plan.write_text(plan_path.read_text())
-    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo)])
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
     check("sync-state dry: passes the allowlist, runs nothing", code == 0 and "all commands pass" in o and not GH_CALLS)
     empty = tmp / "empty.git"
     sh("init", "-q", "--bare", str(empty))
-    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(empty)])
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(empty), str(laptop_plan)])
     check("sync-state refuses when the card blobs are not in the local repo", code == 1 and "fetch workboard" in o)
     builtins_input = builtins.input
     builtins.input = lambda prompt="": "a"
     try:
-        code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo), "--run"])
+        code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     finally:
         builtins.input = builtins_input
     check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
@@ -311,7 +312,7 @@ def main():
         and all(GH[n]["parent"]["number"] == 20 for n in new)
         and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN"],
     )
-    code, o, _e = run_main(ss, ["sync-state", str(laptop_plan), str(repo), "--run"])
+    code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     check(
         "sync-state rerun: nothing repeated",
         code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 2,
@@ -335,6 +336,10 @@ def main():
     )
     later = next(wt.glob(f"board/{R}/issue-*--later.md")).read_text()
     check("new card carries its tl;dr from the issue body", "## tl;dr\n\nNot now." in later)
+    check(
+        "progress kept outside the checkout",
+        not list(laptop_plan.parent.glob("*.done")) and list(Path(os.environ["SYNC_STATE_DIR"]).glob("*.done")),
+    )
     check("plan moved to landed-*.json", not plan_path.exists() and list((wt / "board/outbox").glob("landed-*.json")))
     check("workboard clean", sh("status", "--porcelain", cwd=wt) == "")
 
@@ -458,9 +463,19 @@ def main():
         "splice reads back on the box",
         b.card_tldr(spliced) == "Line one." and b.with_section("old", "Line one.") == spliced,
     )
+    home = tmp / "home"
+    (home / "atc").mkdir(parents=True)
+    os.symlink(wt, home / "atc" / "tasks")  # ~/atc/tasks: the owner's checkout
+    old_home = os.environ.get("HOME")
+    os.environ["HOME"] = str(home)
+    try:
+        code, o, _e = run_main(ss, ["sync-state"])
+    finally:
+        os.environ["HOME"] = old_home or ""
+    check("defaults: ~/atc/tasks and its board/outbox/plan.json", code == 0 and "operations" in o)
     bad_plan = tmp / "bad.json"
     bad_plan.write_text(json.dumps({"workboard": "abc", "ops": [{"why": "x", "gh": ["api", "user"]}]}))
-    code, o, _e = run_main(ss, ["sync-state", str(bad_plan), str(repo), "--run"])
+    code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(bad_plan)])
     check("a plan with one bad command runs nothing", code == 1 and "nothing runs" in o)
 
     print(f"{COUNT[0]} checks, {len(FAILS)} failed" if FAILS else f"{COUNT[0]} checks, all ok")
