@@ -473,6 +473,8 @@ def cmd_pull(a) -> int:
             for path, text in files.items():
                 (a.out / path).parent.mkdir(parents=True, exist_ok=True)
                 (a.out / path).write_text(text)
+        elif not files and not ref_exists(src.mirror):
+            print(f"nothing in scope; no {src.mirror} yet")
         else:
             commit = record_mirror(src, files, len(issues))
             print(f"{commit[:7]} {src.mirror}" if commit else f"no change on {src.mirror}")

@@ -319,6 +319,24 @@ def main():
     code, o, e = pull("--source", "azure")
     check("another source still pulls while one conflicts", code == 0)
 
+    DATA[AZ].clear()
+    sf3 = tmp / "empty.toml"
+    sf3.write_text(SOURCES.replace(f'repo = "{AZ}"', 'repo = "duckdb/empty-repo"'))
+    o = io.StringIO()
+    with redirect_stdout(o), redirect_stderr(io.StringIO()):
+        b.ro = lambda reader, *a: [] if a[0] == "search" else fake(reader, *a)
+        code = b.main(["pull", "--sources", str(sf3), "--source", "azure"])
+    check(
+        "empty source: no mirror branch, no merge",
+        code == 0
+        and "nothing in scope" in o.getvalue()
+        and subprocess.run(
+            ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/heads/remote/duckdb/empty-repo"],
+            check=False,
+        ).returncode
+        != 0,
+    )
+
     print(f"{COUNT[0]} checks, {len(FAILS)} failed" if FAILS else f"{COUNT[0]} checks, all ok")
     return 1 if FAILS else 0
 
