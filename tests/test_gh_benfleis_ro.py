@@ -145,6 +145,24 @@ def main():
     )
     g.TOKEN_FILE = tok
 
+    # -- default token path: $XDG_STATE_HOME/gh-benfleis-ro/token, else ~/.local/state/...
+    saved = {k: os.environ.pop(k, None) for k in ("GH_BENFLEIS_RO_TOKEN_FILE", "XDG_STATE_HOME")}
+    for xdg, want in (
+        (str(TMP / "xs"), TMP / "xs" / "gh-benfleis-ro" / "token"),
+        (None, Path.home() / ".local" / "state" / "gh-benfleis-ro" / "token"),
+    ):
+        if xdg:
+            os.environ["XDG_STATE_HOME"] = xdg
+        else:
+            os.environ.pop("XDG_STATE_HOME", None)
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("gh_benfleis_ro", loader))
+        loader.exec_module(m)
+        check(f"default token file {want}", m.TOKEN_FILE == want)
+    check("default never under ~/.config", ".config" not in str(m.TOKEN_FILE))
+    for k, v in saved.items():
+        if v is not None:
+            os.environ[k] = v
+
     # -- source: no subprocess, no env token
     src = TOOL.read_text()
     check(

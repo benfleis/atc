@@ -41,7 +41,7 @@ the owner's token). A new read is a new verb with a fixed request, reviewed like
    only to that host, at most 3; a redirected `POST` is never replayed; pagination links
    checked the same way. No method-override headers.
 5. **Token:** only from `$GH_BENFLEIS_RO_TOKEN_FILE` (default
-   `~/.config/gh-benfleis-ro/token`), read on each call; a regular file, mode 0600, owned
+   `~/.local/state/gh-benfleis-ro/token`, via `$XDG_STATE_HOME`), read on each call; a regular file, mode 0600, owned
    by the user. `GH_TOKEN` / `GITHUB_TOKEN` are never read; no `gh`, `git` or other
    process is started.
 6. Log: `$ATC_STATE_DIR/gh-benfleis-ro.log` (time, verb, method, URL, status; no token).
@@ -60,9 +60,9 @@ token: the owner's, made knowingly. Record it in `dev-env/migration/`.
 
 ```sh
 cd ~
-install -d -m 700 ~/.config/gh-benfleis-ro
-install -m 600 /dev/null ~/.config/gh-benfleis-ro/token
-$EDITOR ~/.config/gh-benfleis-ro/token      # paste the token, one line
+install -d -m 700 ~/.local/state/gh-benfleis-ro
+install -m 600 /dev/null ~/.local/state/gh-benfleis-ro/token
+$EDITOR ~/.local/state/gh-benfleis-ro/token      # paste the token, one line
 /opt/workspace/config/atc/bin/gh-benfleis-ro whoami
 /opt/workspace/config/atc/bin/gh-benfleis-ro project-fields duckdblabs 43
 /opt/workspace/config/atc/bin/gh-benfleis-ro project-items duckdblabs 43 --max 3
@@ -76,7 +76,7 @@ can write); `project-fields` lists Status, Subdomain, Customer, Priority, ...;
 ## Naming, shared with gh-benomatic42
 
 Same layout as MIGRATION's `gh-benomatic42` (the bot token's wrapper): tool
-`gh-<account>[-ro]` in `config/atc/bin`, token `~/.config/<tool>/token` (0600, one line,
+`gh-<account>[-ro]` in `config/atc/bin`, token `~/.local/state/<tool>/token` (`$XDG_STATE_HOME`; 0600, one line,
 read on each call), override `$<TOOL>_TOKEN_FILE` (`GH_BENFLEIS_RO_TOKEN_FILE`), log
 `$ATC_STATE_DIR/<tool>.log`.
 

@@ -5,7 +5,9 @@
 #   gh-benomatic42 auth git-credential             as git's credential helper (see GH-BENOMATIC42.md)
 #
 # Layout shared with gh-benfleis-ro (GH-BENFLEIS-RO.md "Naming"):
-# - token: $GH_BENOMATIC42_TOKEN_FILE, default ~/.config/gh-benomatic42/token; one line, a regular file
+# - token: $GH_BENOMATIC42_TOKEN_FILE, default ${XDG_STATE_HOME:-~/.local/state}/gh-benomatic42/token
+#   (secrets under ~/.local/state, not ~/.config, so configs copy freely; the old
+#   ~/.config/gh-benomatic42/token is still read, with a warning, until it is moved); one line, a regular file
 #   owned by the caller, mode 0600 (refused otherwise). Rotation = replace the file; no restarts.
 # - GH_TOKEN / GITHUB_TOKEN from the caller's environment are ignored, so a stale or a personal token in
 #   the environment can never be used by mistake.
@@ -16,7 +18,12 @@
 # (its forks, atc-tasks). The token's own scope is the limit.
 set -u
 name=gh-benomatic42
-f=${GH_BENOMATIC42_TOKEN_FILE:-$HOME/.config/$name/token}
+f=${GH_BENOMATIC42_TOKEN_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/$name/token}
+old=$HOME/.config/$name/token
+if [ -z "${GH_BENOMATIC42_TOKEN_FILE:-}" ] && [ ! -e "$f" ] && [ -f "$old" ]; then
+  echo "$name: warning: token at the old place $old; move it: mkdir -p -m 700 ${f%/token} && mv $old $f" >&2
+  f=$old
+fi
 log=${ATC_STATE_DIR:-/opt/workspace/state/atc}/$name.log
 
 die() { echo "$name: $*" >&2; exit 2; }

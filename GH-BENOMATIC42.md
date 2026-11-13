@@ -11,7 +11,7 @@ gh-benomatic42 pr list --repo benomatic42/duckdb-azure
 
 ## Token
 
-`~/.config/gh-benomatic42/token` (override: `$GH_BENOMATIC42_TOKEN_FILE`): one line, a regular file owned
+`~/.local/state/gh-benomatic42/token` (`$XDG_STATE_HOME`; override: `$GH_BENOMATIC42_TOKEN_FILE`; the old `~/.config/gh-benomatic42/token` is still read, with a warning, until moved): one line, a regular file owned
 by the caller, mode 0600; anything else is refused. Read on every call, so a rotation is: replace the file.
 `GH_TOKEN`/`GITHUB_TOKEN` in the caller's environment are ignored (removed before `gh` starts).
 
@@ -36,5 +36,5 @@ arguments and the exit code. Never the token, never the remaining arguments.
 ## Naming
 
 Same layout as `gh-benfleis-ro` ([GH-BENFLEIS-RO.md](GH-BENFLEIS-RO.md)): tool `gh-<account>[-ro]` in
-`config/atc/bin`, token `~/.config/<tool>/token`, override `$<TOOL>_TOKEN_FILE`, log `$ATC_STATE_DIR/<tool>.log`.
+`config/atc/bin`, token `~/.local/state/<tool>/token`, override `$<TOOL>_TOKEN_FILE`, log `$ATC_STATE_DIR/<tool>.log`.
 Difference: this one is not a read-only guard; the token's scope is the limit.

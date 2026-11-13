@@ -20,7 +20,9 @@ Defence in depth (the token may carry write scopes for now):
 4. Host fixed to api.github.com; redirects followed only for GET, only to that host;
    pagination links checked the same way. No method-override headers.
 5. The token comes only from $GH_BENFLEIS_RO_TOKEN_FILE (default
-   ~/.config/gh-benfleis-ro/token), read on each call, mode 0600, owned by the user.
+   $XDG_STATE_HOME/gh-benfleis-ro/token, i.e. ~/.local/state/...), read on each call, mode 0600,
+   owned by the user. Secrets live under ~/.local/state, not ~/.config, so configs can be
+   copied freely.
    GH_TOKEN / GITHUB_TOKEN are never read; no gh, git or other process is started.
 6. Every request is logged to $ATC_STATE_DIR/gh-benfleis-ro.log (time, verb, method, URL,
    status; never the token).
@@ -44,7 +46,8 @@ NAME = "gh-benfleis-ro"
 API_HOST = "api.github.com"
 API = f"https://{API_HOST}"
 STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
-TOKEN_FILE = Path(os.environ.get("GH_BENFLEIS_RO_TOKEN_FILE", Path.home() / ".config" / NAME / "token"))
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+TOKEN_FILE = Path(os.environ.get("GH_BENFLEIS_RO_TOKEN_FILE") or STATE_HOME / NAME / "token")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ORG_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
