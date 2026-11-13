@@ -318,6 +318,45 @@ def main():
         ["project-items", "duckdblabs", "43"], [(200, {}, {"data": {"organization": {"projectV2": None}}})]
     )
     check("invisible project: exit 1", code == 1 and "not visible" in err)
+    iss = {
+        "data": {
+            "repository": {
+                "issue": {
+                    "number": 7,
+                    "title": "T",
+                    "assignees": {"nodes": [{"login": "benfleis"}]},
+                    "labels": {"nodes": [{"name": "x"}]},
+                    "subIssues": {"nodes": [{"number": 8, "assignees": {"nodes": []}}]},
+                    "projectItems": {
+                        "nodes": [
+                            {
+                                "project": {"number": 43, "title": "Engineering", "owner": {"login": "duckdblabs"}},
+                                "fieldValues": {"nodes": [{"name": "Owned", "field": {"name": "Status"}}]},
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+    }
+    code, out, _, fake = run(["issue-fields", "duckdblabs/duckdb-internal", "7"], [(200, {}, iss)])
+    sent = json.loads(fake.seen[0][3])
+    got = json.loads(out)
+    check(
+        "issue-fields: built-in query, owner/repo/number vars",
+        code == 0
+        and sent["query"] == g.ISSUE_FIELDS
+        and sent["variables"] == {"owner": "duckdblabs", "repo": "duckdb-internal", "number": 7},
+    )
+    check(
+        "issue-fields flattens projects and people",
+        got["projects"][0]["fields"] == {"Status": "Owned"}
+        and got["assignees"] == ["benfleis"]
+        and got["subIssues"][0]["assignees"] == [],
+    )
+    code, _, err, _ = run(["issue-fields", "a/b", "1"], [(200, {}, {"data": {"repository": {"issue": None}}})])
+    check("issue-fields: invisible issue exit 1", code == 1 and "not visible" in err)
+    check("issue-fields bad repo refused", run(["issue-fields", "a", "1"])[0] == 2)
     for verb in ("issue", "comments", "sub-issues"):
         code, _, _, fake = run(
             [verb, "duckdblabs/duckdb-internal", "7"], [(200, {}, [] if verb != "issue" else {"n": 7})]

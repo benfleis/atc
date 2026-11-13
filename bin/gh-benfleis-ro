@@ -8,6 +8,8 @@
   gh-benfleis-ro comments OWNER/REPO N         its comments, all pages
   gh-benfleis-ro sub-issues OWNER/REPO N       its sub-issues, all pages
   gh-benfleis-ro search QUERY [--max N]        issue/PR search ('involves:benfleis updated:>=...')
+  gh-benfleis-ro issue-fields OWNER/REPO N     an issue with its type, parent, sub-issues and the
+                                               field values of every project it is on
 
 Defence in depth (the token may carry write scopes for now):
 1. No free requests: every request is built here, from the verbs above. GraphQL documents are
@@ -123,8 +125,51 @@ query($org: String!, $n: Int!) {
 }
 """
 
-BUILTIN_QUERIES = {"project-items": PROJECT_ITEMS, "project-fields": PROJECT_FIELDS}
-ALLOWED_VARIABLES = {"org": str, "n": int, "after": (str, type(None))}
+ISSUE_FIELDS = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      number title state stateReason url createdAt updatedAt closedAt body
+      author { login }
+      issueType { name }
+      assignees(first: 10) { nodes { login } }
+      labels(first: 30) { nodes { name } }
+      milestone { title dueOn }
+      parent { number title state repository { nameWithOwner } }
+      subIssues(first: 100) {
+        nodes { number title state updatedAt issueType { name } repository { nameWithOwner }
+                assignees(first: 5) { nodes { login } } }
+      }
+      projectItems(first: 10) {
+        nodes {
+          project { number title owner { ... on Organization { login } } }
+          fieldValues(first: 30) {
+            nodes {
+              __typename
+              ... on ProjectV2ItemFieldSingleSelectValue { name FIELD }
+              ... on ProjectV2ItemFieldTextValue { text FIELD }
+              ... on ProjectV2ItemFieldDateValue { date FIELD }
+              ... on ProjectV2ItemFieldNumberValue { number FIELD }
+              ... on ProjectV2ItemFieldIterationValue { title FIELD }
+              ... on ProjectV2ItemFieldMilestoneValue { milestone { title } FIELD }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".replace("FIELD", _FIELD_NAME)
+
+BUILTIN_QUERIES = {"project-items": PROJECT_ITEMS, "project-fields": PROJECT_FIELDS, "issue-fields": ISSUE_FIELDS}
+ALLOWED_VARIABLES = {
+    "org": str,
+    "n": int,
+    "after": (str, type(None)),
+    "owner": str,
+    "repo": str,
+    "number": int,
+}
 
 
 # ---------------------------------------------------------------- token, log
@@ -345,23 +390,52 @@ def _project(data: dict, org: str, number: int) -> dict:
     return proj
 
 
+def _flatten_fields(values: dict) -> dict:
+    fields = {}
+    for v in values["nodes"]:
+        name = (v.get("field") or {}).get("name")
+        if not name:
+            continue
+        val = next((v[k] for k in ("name", "text", "date", "number", "title") if k in v), None)
+        if "milestone" in v:
+            val = (v["milestone"] or {}).get("title")
+        fields[name] = val
+    return fields
+
+
+def issue_fields(token: str, repo: str, number: int):
+    owner, name = _repo(repo).split("/")
+    data = graphql(token, "issue-fields", {"owner": owner, "repo": name, "number": number})
+    issue = (data.get("repository") or {}).get("issue")
+    if issue is None:
+        raise RuntimeError(f"issue {repo}#{number} not visible to this token")
+    for k in ("assignees", "labels"):
+        issue[k] = [n.get("login") or n.get("name") for n in issue[k]["nodes"]]
+    issue["subIssues"] = issue["subIssues"]["nodes"]
+    for sub in issue["subIssues"]:
+        sub["assignees"] = [n["login"] for n in sub["assignees"]["nodes"]]
+    projects = []
+    for item in issue.pop("projectItems")["nodes"]:
+        p = item["project"]
+        projects.append(
+            {
+                "org": (p.get("owner") or {}).get("login"),
+                "number": p["number"],
+                "title": p["title"],
+                "fields": _flatten_fields(item["fieldValues"]),
+            }
+        )
+    issue["projects"] = projects
+    return issue
+
+
 def project_items(token: str, org: str, number: int, limit: int):
     items, after = [], None
     while len(items) < limit:
         proj = _project(graphql(token, "project-items", {"org": org, "n": number, "after": after}), org, number)
         page = proj["items"]
         for node in page["nodes"]:
-            fields = {}
-            for v in node["fieldValues"]["nodes"]:
-                name = (v.get("field") or {}).get("name")
-                if not name:
-                    continue
-                val = next((v[k] for k in ("name", "text", "date", "number", "title") if k in v), None)
-                if "milestone" in v:
-                    val = (v["milestone"] or {}).get("title")
-                fields[name] = val
-            node["fields"] = fields
-            del node["fieldValues"]
+            node["fields"] = _flatten_fields(node.pop("fieldValues"))
             items.append(node)
         if not page["pageInfo"]["hasNextPage"]:
             break
@@ -420,7 +494,7 @@ def main(argv=None) -> int:
         s.add_argument("number", type=int)
         if name == "project-items":
             s.add_argument("--max", type=int, default=10_000)
-    for name in ("issue", "comments", "sub-issues"):
+    for name in ("issue", "comments", "sub-issues", "issue-fields"):
         s = sub.add_parser(name)
         s.add_argument("repo")
         s.add_argument("number", type=int)
@@ -440,6 +514,8 @@ def main(argv=None) -> int:
             out = project_items(token, _org(a.org), a.number, a.max)
         elif a.verb == "issue":
             out = send("GET", api_url(f"repos/{_repo(a.repo)}/issues/{a.number}"), token)[2]
+        elif a.verb == "issue-fields":
+            out = issue_fields(token, a.repo, a.number)
         elif a.verb == "comments":
             out = get_all(f"repos/{_repo(a.repo)}/issues/{a.number}/comments", token)
         elif a.verb == "sub-issues":
