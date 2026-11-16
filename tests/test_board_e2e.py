@@ -144,7 +144,7 @@ def fake_gh(argv, stdin=None):
             typ,
             body=stdin,
             assignees=flag("--assignee"),
-            parent=int(flag("--parent")[0]) if flag("--parent") else None,
+            parent=num(flag("--parent")[0]) if flag("--parent") else None,
         )
         GH[n]["projects"] = []
         return f"https://github.com/{R}/issues/{n}"
@@ -244,6 +244,17 @@ def main():
         f"# Later\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nPriority: 3 - Goal\nSubdomain: Databricks\n"
         f"Parent: github:{R}#20\n\n## tl;dr\n\nNot now.\n"
     )
+    (wt / "board/local/grandchild.md").write_text(
+        f"# Grandchild\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nMilestone: v2.0.1\n"
+        f"Parent: local:done-one\n\n## tl;dr\n\nUnder done-one.\n"
+    )
+    (wt / "board/local/orphan.md").write_text(
+        f"# Orphan\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nParent: local:nowhere\n\n## tl;dr\n\nx\n"
+    )
+    (wt / "board/local/waiting.md").write_text(
+        f"# Waiting\n\nType: task\nBoard: held github:{R} (wave 2)\nStatus: TODO\nParent: local:done-one\n\n"
+        "## tl;dr\n\nLater.\n"
+    )
     sh("add", "board", cwd=wt)
     sh("commit", "-qm", "split", cwd=wt)
 
@@ -256,7 +267,7 @@ def main():
     plan_path = wt / "board/outbox/plan.json"
     plan = json.loads(plan_path.read_text())
     whys = [op["why"] for op in plan["ops"]]
-    check("plan: creates both local cards", sum(w.startswith("create local/") for w in whys) == 2)
+    check("plan: creates the three plannable local cards", sum(w.startswith("create local/") for w in whys) == 3)
     check(
         "plan: #20 type, Status, Subdomain, body",
         any("#20: type" in w for w in whys)
@@ -270,7 +281,23 @@ def main():
         > whys.index("local/done-one: Subdomain - -> Databricks"),
     )
     check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
-    check("plan: touches lists the cards", len(plan["touches"]) == 3)
+    check("plan: Milestone by hand", any("grandchild: set Milestone to 'v2.0.1'" in m for m in plan["manual"]))
+    creates = [op["capture"] for op in plan["ops"] if op.get("capture")]
+    gc = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
+    check(
+        "plan: a local parent is created first, the child gets --parent {local/...}",
+        creates.index("local/done-one") < creates.index("local/grandchild")
+        and gc["gh"][gc["gh"].index("--parent") + 1] == "{local/done-one}",
+    )
+    check(
+        "plan: a card whose local parent is not in the plan is held, with a note",
+        "local/orphan" not in creates and any("local/orphan: held" in n for n in plan["notes"]),
+    )
+    check(
+        "plan: a held card is not created, with a note",
+        "local/waiting" not in creates and any("local/waiting: held (wave 2)" in n for n in plan["notes"]),
+    )
+    check("plan: touches lists the cards", len(plan["touches"]) == 4)
     check(
         "plan: no content, bodies by card blob",
         "Split per type." not in plan_path.read_text()
@@ -309,15 +336,15 @@ def main():
     )
     new = [n for n in GH if n > 21]
     check(
-        "GitHub: two new sub-issues of #20, one closed",
-        len(new) == 2
-        and all(GH[n]["parent"]["number"] == 20 for n in new)
-        and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN"],
+        "GitHub: three new issues, two under #20, one under done-one, one closed",
+        len(new) == 3
+        and sorted(GH[n]["parent"]["number"] for n in new) == sorted([20, 20, min(new)])
+        and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN", "OPEN"],
     )
     code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     check(
         "sync-state rerun: nothing repeated",
-        code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 2,
+        code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 3,
     )
 
     # the closed one is not assigned-open any more; give the open one an assignee so it is in scope
@@ -326,15 +353,24 @@ def main():
     code, o, _e = board("pull", "--sources", str(sf), "--landed")
     check("pull --landed: ok", code == 0)
     files = sh("ls-files", "board", cwd=wt).split()
+    left = sorted(p.name for p in (wt / "board/local").glob("*.md")) if (wt / "board/local").exists() else []
+    check("only the unplanned local cards stay", left == ["orphan.md", "waiting.md"])
+    w = (wt / "board/local/waiting.md").read_text()
     check(
-        "local cards gone, issue cards there",
-        not any(f.startswith("board/local/") for f in files)
-        and sum(f.startswith(f"board/{R}/issue-") for f in files) == 5,
+        "held card's local Parent rewritten to the landed issue, still held",
+        re.search(rf"^Parent: github:{re.escape(R)}#\d+$", w, re.MULTILINE) and "Board: held" in w,
+    )
+    gcard = next(wt.glob(f"board/{R}/issue-*--grandchild.md")).read_text()
+    check("grandchild landed under done-one", re.search(rf"^Parent: github:{re.escape(R)}#\d+$", gcard, re.MULTILINE))
+    check(
+        "landed local cards gone, issue cards there",
+        sum(f.startswith("board/local/") for f in files) == 2
+        and sum(f.startswith(f"board/{R}/issue-") for f in files) == 6,
     )
     t20 = c20.read_text()
     check(
         "#20 card: refs to the new issues, no local: left",
-        "local:" not in t20 and all(f"github:{R}#{n}" in t20 for n in new),
+        "local:" not in t20 and all(f"github:{R}#{n}" in t20 for n in new if GH[n]["parent"]["number"] == 20),
     )
     later = next(wt.glob(f"board/{R}/issue-*--later.md")).read_text()
     check("new card carries its tl;dr from the issue body", "## tl;dr\n\nNot now." in later)
@@ -476,6 +512,13 @@ def main():
         ),
     )
     check("refuse: --body-file without a body ref", refused(edit_body))
+    mk_child = ["issue", "create", "-R", R, "--title", "c", "--parent", "{local/p}"]
+    check("allow: --parent of an issue created earlier in the plan", not refused(mk_child, captured={"local/p"}))
+    check("refuse: --parent of an issue not created in the plan", refused(mk_child))
+    check(
+        "refuse: --add-sub-issue with a placeholder",
+        refused(["issue", "edit", "5", "-R", R, "--add-sub-issue", "{local/p}"], captured={"local/p"}),
+    )
     check("refuse: a splice without expect", refused(edit_body, {"card": "board/x.md", "blob": blob, "mode": "splice"}))
     check(
         "refuse: a body ref that is not a blob id",

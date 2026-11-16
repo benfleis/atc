@@ -338,13 +338,18 @@ def collect(b, sources, only=(), with_diff=False) -> dict:
                     c["incoming"]["diff"] = udiff(old_text, tip_text, f"seen:{path}", f"mirror:{path}")
         # outgoing: workboard against the mirror as merged
         base_text = show(b, base, path) if base else None
-        if text is not None and text != base_text:
+        held = (head.get("Board") or "").startswith("held ")
+        c["held"] = held
+        if path.startswith("board/personal/"):
+            pass  # personal cards never go upward: no outgoing
+        elif text is not None and text != base_text:
             base_card = parse(b, base_text)
             c["outgoing"] = {
                 "ops": ops_by.get(path, []),
                 "fields": field_changes(base_card, card) if base_card else [],
                 "body": body_stat(base_card, card),
-                "new": base_text is None,
+                "new": base_text is None and not held,
+                "held": held,
             }
             if with_diff:
                 c["outgoing"]["diff"] = udiff(base_text, text, f"mirror:{path}", f"workboard:{path}")
@@ -520,7 +525,9 @@ def detail(c, depth, with_diff):
             continue
         fs = ", ".join(f"{f['name']} {_short(f['old'])} -> {_short(f['new'])}" for f in ch["fields"])
         what = (
-            "new"
+            "held (not created until it is set to new)"
+            if ch.get("held")
+            else "new"
             if ch.get("new")
             else ("gone" if ch.get("gone") else f"+{ch['body']['added']}/-{ch['body']['removed']}")
         )

@@ -136,8 +136,9 @@ def check(op: dict, captured: set) -> list:
         if b.get("mode") == "splice" and not op.get("expect"):
             bad.append("a body splice needs the current body's hash (expect)")
     for v in flags.get("--parent", []) + flags.get("--add-sub-issue", []):
-        if not v.isdigit():
-            bad.append(f"parent/sub-issue {v!r} is not an issue number")
+        created = PLACEHOLDER.match(v) and PLACEHOLDER.match(v).group(1) in captured  # made earlier in this plan
+        if not (v.isdigit() or (created and v in flags.get("--parent", []))):
+            bad.append(f"parent/sub-issue {v!r} is not an issue number or an issue created earlier in the plan")
     if sub[0] == "project":
         if pos != [PROJECT[0]] or flags.get("--owner") != [PROJECT[1]]:
             bad.append("not the Engineering project (number and --owner)")

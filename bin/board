@@ -314,11 +314,12 @@ def pull(src: Source, max_items: int, workers: int = 4):
                 issues[n] = issue
                 if not src.follow:
                     continue
+                # sub-issues of any card are cards too (a task created under a task stays in scope)
+                for c in issue["subIssues"]:
+                    if c["repository"]["nameWithOwner"] == src.repo and c["number"] not in issues:
+                        queue.append(c["number"])
+                        why.setdefault(c["number"], f"sub-issue of #{n}")
                 if (issue.get("issueType") or {}).get("name") in PARENT_TYPES and issue["state"] == "OPEN":
-                    for c in issue["subIssues"]:
-                        if c["repository"]["nameWithOwner"] == src.repo and c["number"] not in issues:
-                            queue.append(c["number"])
-                            why.setdefault(c["number"], f"sub-issue of #{n}")
                     for r, m, kind in body_refs(issue.get("body"), src.repo):
                         if r == src.repo and kind != "pull" and m not in issues:
                             queue.append(m)
@@ -565,10 +566,13 @@ def project_ids(src: Source) -> dict:
 
 
 PROJECT_SET = ("Status", "Subdomain", "Customer")  # single-select project fields sync-state may set
-MANUAL = ("Priority",)  # org issue field: not settable through the project, so by hand
+MANUAL = {  # not set by the plan: by hand, with why
+    "Priority": "org issue field, not settable through the project",
+    "Milestone": "repo milestone; the plan does not set milestones",
+}
 
 
-def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: dict) -> tuple:
+def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: dict | None = None) -> tuple:
     """(ops, manual, notes) for one source. cards/mirror: path -> text; blobs: path -> git blob id
     of the committed card, which the laptop reads the body from (the plan carries no content)."""
     ops, manual, notes = [], [], []
@@ -579,7 +583,7 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
     def op(why, *argv, body=None, capture=None, expect=None):
         o = {"why": why, "gh": list(argv), "card": current[0]}
         if body is not None:
-            o["body"] = {"card": current[0], "blob": blobs[current[0]], **body}
+            o["body"] = {"card": current[0], "blob": (blobs or {}).get(current[0]), **body}
         if capture:
             o["capture"] = capture
         if expect:
@@ -612,10 +616,10 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
                 "--value",
                 new,
             )
-        for f in MANUAL:
+        for f, why in MANUAL.items():
             new, old = head.get(f), (old_head or {}).get(f)
             if new and new != "-" and new != old:
-                manual.append(f"{label}: set {f} to {new!r} by hand (org issue field)")
+                manual.append(f"{label}: set {f} to {new!r} by hand ({why})")
         if close:
             op(
                 f"{label}: Done = closed (the board moves it)",
@@ -629,15 +633,55 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
             )
 
     org_proj = f"{src.project[0]}" if src.project else None
-    # 1. local cards that create an issue in this repo
+    # 1. local cards that create an issue in this repo: `Board: new github:<repo>`. A card whose
+    # Parent is another local card is created after it, as its sub-issue ({local/<slug>} is filled
+    # in by sync-state); if that parent is not created in this plan, the card is held, with a note.
+    # `Board: held ...` cards are never created; they are listed in the notes.
+    local = {}
     for path, text in sorted(cards.items()):
         if not path.startswith("board/local/"):
             continue
         card = parse_card(text)
-        target_repo = (card["head"].get("Board", "").split() + [""])[1].removeprefix("github:")
-        if not card["head"].get("Board", "").startswith("new ") or target_repo != R:
+        board_ref = card["head"].get("Board", "").split()
+        target_repo = (board_ref + ["", ""])[1].removeprefix("github:")
+        if target_repo != R:
             continue
         name = path[len("board/") : -len(".md")]  # local/<slug>
+        if board_ref[:1] == ["held"]:
+            why = card["head"]["Board"].split(None, 2)[2:]
+            notes.append(f"{name}: held{' ' + why[0] if why else ''}; not created")
+        elif board_ref[:1] == ["new"]:
+            local[name] = (path, card)
+    order, state = [], {}
+
+    def visit(name):  # parents before children; a cycle or a missing local parent holds the card
+        if state.get(name) == "done":
+            return True
+        if state.get(name) == "busy":
+            return False
+        state[name] = "busy"
+        lp = re.fullmatch(r"local:(?:local/)?([\w.-]+)", local[name][1]["head"].get("Parent", ""))
+        ok = True
+        if lp:
+            pname = "local/" + lp.group(1)
+            if pname not in local:
+                notes.append(
+                    f"{name}: held: its Parent {pname} is not created in this plan (held or missing); "
+                    "re-plan after it lands"
+                )
+                ok = False
+            elif not visit(pname):
+                notes.append(f"{name}: held: its Parent {pname} is held")
+                ok = False
+        state[name] = "done" if ok else "held"
+        if ok:
+            order.append(name)
+        return ok
+
+    for name in sorted(local):
+        visit(name)
+    for name in order:
+        path, card = local[name]
         current[0] = path
         ph = "{" + name + "}"
         argv = ["issue", "create", "-R", R, "--title", card["title"], "--body-file", "-"]
@@ -645,8 +689,11 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
         if typ not in ("task", "-"):
             argv += ["--type", typ.capitalize()]
         parent = gh_ref(card["head"].get("Parent", ""))
+        lp = re.fullmatch(r"local:(?:local/)?([\w.-]+)", card["head"].get("Parent", ""))
         if parent and parent[0] == R:
             argv += ["--parent", str(parent[1])]
+        elif lp:
+            argv += ["--parent", "{local/" + lp.group(1) + "}"]
         for who in [a.strip() for a in card["head"].get("Assignees", "").split(",") if a.strip()]:
             argv += ["--assignee", who]
         op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name}, capture=name)
