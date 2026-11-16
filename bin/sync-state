@@ -4,7 +4,7 @@
   sync-state [--run] [--repo DIR] [PLAN.json]
 
   without --run: show the plan, check every command, run nothing
-  with --run:    run it, asking before each command (y / n = stop / a = all)
+  with --run:    run it, asking once per step (a card's commands; y / n = stop / a = all)
 
   --repo DIR     the owner's checkout of the task notes, on branch workboard (default ~/atc/tasks;
                  update it with `git -C ~/atc/tasks pull --ff-only` first)
@@ -36,7 +36,7 @@ from pathlib import Path
 
 # ---- the allowlist: what a plan may ask gh to do --------------------------------------------
 REPOS = {"duckdblabs/duckdb-internal"}  # repos the owner posts to through this script
-PROJECT = ("43", "duckdblabs")  # the Engineering board: number, owner
+PROJECT = ("43", "duckdblabs", "Engineering")  # the Engineering board: number, owner, title
 FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
     ("issue", "create"): {
         "-R": True,
@@ -45,6 +45,8 @@ FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
         "--type": True,
         "--parent": True,
         "--assignee": True,
+        "--milestone": True,
+        "--project": True,
     },
     ("issue", "edit"): {
         "-R": True,
@@ -53,6 +55,7 @@ FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
         "--parent": True,
         "--add-sub-issue": True,
         "--body-file": True,
+        "--milestone": True,
     },
     ("issue", "close"): {"-R": True, "--reason": True},
     ("project", "item-add"): {"--owner": True, "--url": True},
@@ -139,6 +142,8 @@ def check(op: dict, captured: set) -> list:
         created = PLACEHOLDER.match(v) and PLACEHOLDER.match(v).group(1) in captured  # made earlier in this plan
         if not (v.isdigit() or (created and v in flags.get("--parent", []))):
             bad.append(f"parent/sub-issue {v!r} is not an issue number or an issue created earlier in the plan")
+    if flags.get("--project", [PROJECT[2]]) != [PROJECT[2]]:
+        bad.append(f"--project {flags['--project']} is not the {PROJECT[2]} board")
     if sub[0] == "project":
         if pos != [PROJECT[0]] or flags.get("--owner") != [PROJECT[1]]:
             bad.append("not the Engineering project (number and --owner)")
@@ -212,37 +217,49 @@ def main() -> int:
         print("\nall commands pass the allowlist; run with --run to post.")
         return 0
 
-    ask = True
+    # one prompt per step (a card: its create or edits, then its fields); commands run in order
+    steps = {}
     for i, op in enumerate(plan["ops"]):
-        if i in state["done"]:
-            continue
-        argv = [PLACEHOLDER.sub(lambda m: state["urls"][m.group(1)], a) for a in op["gh"]]
-        print(f"\n{i + 1}. {op['why']}\n   gh {' '.join(argv)}")
-        now, body = "", None
-        if op.get("expect"):
-            e = op["expect"]
-            now = gh(["issue", "view", str(e["number"]), "-R", e["repo"], "--json", "body", "-q", ".body"])
-            if hashlib.sha256(now.rstrip().encode()).hexdigest() != e["body_sha256"]:
-                raise SystemExit("   the issue body changed since the plan was made: stop (pull again on the box)")
-        if "body" in op:
-            body = body_for(op, repo, now)
-            print("   --- body ---\n   " + body.replace("\n", "\n   ") + "\n   ------------")
+        if i not in state["done"]:
+            steps.setdefault(op.get("step", i), []).append(i)
+    ask = True
+    for k, (step, idx) in enumerate(steps.items(), 1):
+        print(f"\nstep {k}/{len(steps)}: {step}")
+        bodies = {}
+        for i in idx:
+            op = plan["ops"][i]
+            argv = [PLACEHOLDER.sub(lambda m: state["urls"].get(m.group(1), m.group(0)), a) for a in op["gh"]]
+            print(f"  {i + 1}. {op['why']}\n     gh {' '.join(argv)}")
+            now = ""
+            if op.get("expect"):
+                e = op["expect"]
+                now = gh(["issue", "view", str(e["number"]), "-R", e["repo"], "--json", "body", "-q", ".body"])
+                if hashlib.sha256(now.rstrip().encode()).hexdigest() != e["body_sha256"]:
+                    raise SystemExit(
+                        "     the issue body changed since the plan was made: stop (pull again on the box)"
+                    )
+            if "body" in op:
+                bodies[i] = body_for(op, repo, now)
+                print("     --- body ---\n     " + bodies[i].replace("\n", "\n     ") + "\n     ------------")
         if ask:
-            answer = input("   run? [y/n/a] ").strip().lower()
+            answer = input("  run this step? [y/n/a] ").strip().lower()
             if answer == "a":
                 ask = False
             elif answer != "y":
                 print("stopped.")
                 break
-        out = gh(argv, body)
-        if op.get("capture"):
-            url = out.splitlines()[-1].strip()
-            if not ISSUE_URL.match(url):
-                raise SystemExit(f"   issue create did not print an issue URL: {out!r}")
-            state["urls"][op["capture"]] = url
-            print(f"   -> {url}")
-        state["done"].append(i)
-        state_path.write_text(json.dumps(state, indent=1) + "\n")
+        for i in idx:
+            op = plan["ops"][i]
+            argv = [PLACEHOLDER.sub(lambda m: state["urls"][m.group(1)], a) for a in op["gh"]]
+            out = gh(argv, bodies.get(i))
+            if op.get("capture"):
+                url = out.splitlines()[-1].strip()
+                if not ISSUE_URL.match(url):
+                    raise SystemExit(f"  issue create did not print an issue URL: {out!r}")
+                state["urls"][op["capture"]] = url
+                print(f"  -> {url}")
+            state["done"].append(i)
+            state_path.write_text(json.dumps(state, indent=1) + "\n")
     print(f"\n{len(state['done'])}/{len(plan['ops'])} done; progress in {state_path}")
     return 0
 

@@ -562,13 +562,13 @@ def with_section(body: str, tldr: str) -> str:
 def project_ids(src: Source) -> dict:
     org, n = src.project
     data = ro(src.reader, "project-fields", org, str(n))
-    return {"id": data["id"], "fields": {f["name"]: f for f in data["fields"]["nodes"] if f.get("name")}}
+    fields = {f["name"]: f for f in data["fields"]["nodes"] if f.get("name")}
+    return {"id": data["id"], "title": data.get("title"), "fields": fields}
 
 
 PROJECT_SET = ("Status", "Subdomain", "Customer")  # single-select project fields sync-state may set
 MANUAL = {  # not set by the plan: by hand, with why
     "Priority": "org issue field, not settable through the project",
-    "Milestone": "repo milestone; the plan does not set milestones",
 }
 
 
@@ -632,7 +632,6 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
                 "completed",
             )
 
-    org_proj = f"{src.project[0]}" if src.project else None
     # 1. local cards that create an issue in this repo: `Board: new github:<repo>`. A card whose
     # Parent is another local card is created after it, as its sub-issue ({local/<slug>} is filled
     # in by sync-state); if that parent is not created in this plan, the card is held, with a note.
@@ -696,18 +695,13 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
             argv += ["--parent", "{local/" + lp.group(1) + "}"]
         for who in [a.strip() for a in card["head"].get("Assignees", "").split(",") if a.strip()]:
             argv += ["--assignee", who]
+        ms = card["head"].get("Milestone", "-")
+        if ms != "-":
+            argv += ["--milestone", ms]
+        if src.project and proj and proj.get("title"):
+            argv += ["--project", proj["title"]]  # added to the board in the same call
         op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name}, capture=name)
         if src.project:
-            op(
-                f"{name}: add to project {src.project[0]}/{src.project[1]}",
-                "project",
-                "item-add",
-                str(src.project[1]),
-                "--owner",
-                org_proj,
-                "--url",
-                ph,
-            )
             set_fields(ph, card["head"], None, name)
     # 2. existing issues whose card changed against the mirror
     for path, text in sorted(cards.items()):
@@ -730,6 +724,12 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
                 "--type",
                 new["head"]["Type"].capitalize(),
             )
+        ms_new, ms_old = new["head"].get("Milestone", "-"), old["head"].get("Milestone", "-")
+        if ms_new != ms_old:
+            if ms_new == "-":
+                manual.append(f"{label}: remove milestone {ms_old!r} by hand")
+            else:
+                op(f"{label}: milestone {ms_old} -> {ms_new}", "issue", "edit", str(n), "-R", R, "--milestone", ms_new)
         olda = {a.strip() for a in old["head"].get("Assignees", "").split(",") if a.strip()}
         for who in [a.strip() for a in new["head"].get("Assignees", "").split(",") if a.strip()]:
             if who not in olda:
@@ -816,16 +816,22 @@ def cmd_plan(a) -> int:
         proj = project_ids(src) if src.project else None
         ops, manual, notes = plan_ops(src, mine, mirror, proj, blobs)
         plan["touches"] = sorted(set(plan.get("touches", [])) | {o["card"] for o in ops})
+        for o in ops:  # one step per card: sync-state asks once per step
+            o["step"] = o["card"]
         plan["ops"] += ops
         plan["manual"] += manual
         plan["notes"] += notes
     out = WORKTREE / "board" / "outbox" / "plan.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(plan, indent=1) + "\n")
-    print(f"# {len(plan['ops'])} operations -> {out.relative_to(WORKTREE)}\n")
-    for i, o in enumerate(plan["ops"], 1):
-        body = f"  < body of {o['body']['card']} ({o['body']['mode']})" if "body" in o else ""
-        print(f"{i:2}. {o['why']}\n    gh {' '.join(o['gh'])}{body}")
+    steps = list(dict.fromkeys(o["step"] for o in plan["ops"]))
+    print(f"# {len(steps)} steps, {len(plan['ops'])} commands -> {out.relative_to(WORKTREE)}\n")
+    for k, step in enumerate(steps, 1):
+        print(f"step {k}: {step}")
+        for i, o in enumerate(plan["ops"], 1):
+            if o["step"] == step:
+                body = f"  < body of {o['body']['card']} ({o['body']['mode']})" if "body" in o else ""
+                print(f"  {i:2}. {o['why']}\n      gh {' '.join(o['gh'])}{body}")
     for m in plan["manual"]:
         print(f"by hand: {m}")
     for n in plan["notes"]:

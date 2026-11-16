@@ -113,6 +113,7 @@ def fake_ro(reader, *args):
         opts = lambda *xs: [{"id": x, "name": x} for x in xs]
         return {
             "id": PID,
+            "title": "Engineering",
             "fields": {
                 "nodes": [
                     {"name": "Status", "options": opts("Backlog", "TODO", "In Progress", "Long-running", "Done")},
@@ -146,7 +147,12 @@ def fake_gh(argv, stdin=None):
             assignees=flag("--assignee"),
             parent=num(flag("--parent")[0]) if flag("--parent") else None,
         )
-        GH[n]["projects"] = []
+        GH[n]["projects"] = (
+            [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": {}}]
+            if flag("--project") == ["Engineering"]
+            else []
+        )
+        GH[n]["milestone"] = {"title": flag("--milestone")[0]} if flag("--milestone") else None
         return f"https://github.com/{R}/issues/{n}"
     if argv[:2] == ["issue", "edit"]:
         i = GH[num(argv[2])]
@@ -281,7 +287,15 @@ def main():
         > whys.index("local/done-one: Subdomain - -> Databricks"),
     )
     check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
-    check("plan: Milestone by hand", any("grandchild: set Milestone to 'v2.0.1'" in m for m in plan["manual"]))
+    gc_op = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
+    check(
+        "plan: Milestone and project set at create, no item-add",
+        "--milestone" in gc_op["gh"]
+        and gc_op["gh"][gc_op["gh"].index("--project") + 1] == "Engineering"
+        and not any(op["gh"][:2] == ["project", "item-add"] for op in plan["ops"])
+        and not any("Milestone" in m for m in plan["manual"]),
+    )
+    check("plan: one step per card", len({op["step"] for op in plan["ops"]}) == 4)
     creates = [op["capture"] for op in plan["ops"] if op.get("capture")]
     gc = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
     check(
@@ -321,11 +335,13 @@ def main():
     code, o, _e = run_main(ss, ["sync-state", "--repo", str(empty), str(laptop_plan)])
     check("sync-state refuses when the card blobs are not in the local repo", code == 1 and "fetch workboard" in o)
     builtins_input = builtins.input
-    builtins.input = lambda prompt="": "a"
+    prompts = []
+    builtins.input = lambda prompt="": prompts.append(prompt) or "y"
     try:
         code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     finally:
         builtins.input = builtins_input
+    check("sync-state asks once per step", len(prompts) == 4 and all("step" in p for p in prompts))
     check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
     check(
         "GitHub: #20 is an epic, Long-running, body has the section",
@@ -513,6 +529,14 @@ def main():
     )
     check("refuse: --body-file without a body ref", refused(edit_body))
     mk_child = ["issue", "create", "-R", R, "--title", "c", "--parent", "{local/p}"]
+    check(
+        "refuse: --project of another board",
+        refused(["issue", "create", "-R", R, "--title", "x", "--project", "DevRel"]),
+    )
+    check(
+        "allow: --project Engineering and --milestone at create",
+        not refused(["issue", "create", "-R", R, "--title", "x", "--project", "Engineering", "--milestone", "v2.0.1"]),
+    )
     check("allow: --parent of an issue created earlier in the plan", not refused(mk_child, captured={"local/p"}))
     check("refuse: --parent of an issue not created in the plan", refused(mk_child))
     check(
