@@ -6,6 +6,8 @@
   without --run: show the plan, check every command, run nothing
   with --run:    run it, asking once per step (a card's commands; y / n = stop / a = all)
 
+  SYNC_STATE_GH  run gh through this (e.g. ~/atc/gh-mine, which allows only the owner's own
+                 issues); the check-only mode then asks it about every command first
   --repo DIR     the owner's checkout of the task notes, on branch workboard (default ~/atc/tasks;
                  update it with `git -C ~/atc/tasks pull --ff-only` first)
   PLAN.json      default DIR/board/outbox/plan.json
@@ -156,8 +158,11 @@ def check(op: dict, captured: set) -> list:
     return bad
 
 
+GH = os.environ.get("SYNC_STATE_GH", "gh")  # e.g. ~/atc/gh-mine: only the owner's own issues
+
+
 def gh(argv: list, stdin=None) -> str:
-    r = subprocess.run(["gh", *argv], input=stdin, capture_output=True, text=True, check=False)
+    r = subprocess.run([GH, *argv], input=stdin, capture_output=True, text=True, check=False)
     if r.returncode != 0:
         raise SystemExit(f"gh failed ({r.returncode}): {r.stderr.strip()}")
     return r.stdout.strip()
@@ -214,6 +219,17 @@ def main() -> int:
         print(f"\n{problems} problem(s): nothing runs.")
         return 1
     if not run:
+        if GH != "gh":  # a guard such as gh-mine: ask it about every command now, before any runs
+            blocked = 0
+            for i, op in enumerate(plan["ops"]):
+                r = subprocess.run([GH, "--check", *op["gh"]], capture_output=True, text=True, check=False)
+                if r.returncode != 0:
+                    blocked += 1
+                    print(f"{i + 1:2}. {op['why']}\n    {GH}: {r.stderr.strip()}")
+            if blocked:
+                print(f"\n{blocked} command(s) blocked by {GH}: nothing would run past the first.")
+                return 1
+            print(f"\n{GH}: every command touches only allowed issues.")
         print("\nall commands pass the allowlist; run with --run to post.")
         return 0
 

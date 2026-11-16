@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""gh-mine: run a gh command only if every issue it changes is the owner's own work.
+
+  gh-mine [--check] <gh args...>      e.g. gh-mine issue edit 11906 -R duckdblabs/duckdb-internal --type Epic
+
+For commands that change issues (issue create / edit / close / reopen / comment / delete /
+transfer / lock / pin, project item-add / item-edit / item-archive / item-delete), every issue the
+command touches must pass the rules below, else it exits 3 and runs nothing. Anything else (gh
+issue view, gh auth status, ...) passes straight through. --check: decide and print, run nothing.
+
+Issues a command touches: its target (the number, URL or --url), and the issues named by --parent,
+--add-sub-issue, --remove-sub-issue, --add-blocked-by and the like (their sub-issue or dependency
+lists change too). `issue create` touches only its --parent.
+
+Rules, in order (~/atc/gh-mine.conf; one per line; ` #` starts a comment):
+  block owner/repo#N       never touched, whatever else holds
+  allow owner/repo#N       touched even if not mine (e.g. someone's epic you add a sub-issue to)
+  me LOGIN                 who "mine" means (default: the login of `gh api user`)
+and the default: an issue is mine if LOGIN is its author or one of its assignees, read live with
+`gh issue view`. Every decision goes to ~/atc/gh-mine.log.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("GH_MINE_HOME", Path.home() / "atc"))
+CONF, LOG = HOME / "gh-mine.conf", HOME / "gh-mine.log"
+CHANGES = {
+    "issue": {
+        "create",
+        "edit",
+        "close",
+        "reopen",
+        "comment",
+        "delete",
+        "transfer",
+        "lock",
+        "unlock",
+        "pin",
+        "unpin",
+        "develop",
+    },
+    "project": {"item-add", "item-edit", "item-archive", "item-delete"},
+}
+REF_FLAGS = {
+    "--parent",
+    "--add-sub-issue",
+    "--remove-sub-issue",
+    "--add-blocked-by",
+    "--remove-blocked-by",
+    "--add-blocking",
+    "--remove-blocking",
+    "--blocked-by",
+    "--blocking",
+}
+URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)$")
+
+
+def gh(*args) -> str:
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise SystemExit(f"gh-mine: gh {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def read_conf():
+    allow, block, me = set(), set(), None
+    for line in CONF.read_text().splitlines() if CONF.exists() else []:
+        words = re.sub(r"(^|\s)#.*$", "", line).split()  # comments start with `#` after a space
+        if len(words) == 2 and words[0] in ("allow", "block"):
+            (allow if words[0] == "allow" else block).add(words[1])
+        elif len(words) == 2 and words[0] == "me":
+            me = words[1]
+        elif words:
+            raise SystemExit(f"gh-mine: {CONF}: cannot read {line!r}")
+    return allow, block, me
+
+
+def touched(argv: list) -> list:
+    """owner/repo#N for every issue the command changes."""
+    sub, rest = argv[1], argv[2:]
+    repo = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a in ("-R", "--repo")), None)
+    out, pos, i = [], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("-") and "=" in a:
+            a, v = a.split("=", 1)
+            vals, i = [v], i + 1
+        elif a.startswith("-"):
+            vals, i = [rest[i + 1]] if i + 1 < len(rest) else [], i + 2
+        else:
+            pos.append(a)
+            i += 1
+            continue
+        if a in REF_FLAGS or a == "--url":
+            out += [v for val in vals for v in val.split(",")]
+    if argv[0] == "issue" and sub != "create":
+        out += pos[:1]
+    refs = []
+    for t in out:
+        if re.fullmatch(r"\{local/[\w.-]+\}", t):
+            continue  # an issue sync-state creates earlier in the same plan: the owner's by construction
+        m = URL.match(t)
+        if m:
+            refs.append(f"{m.group(1)}#{m.group(2)}")
+        elif t.isdigit() and repo:
+            refs.append(f"{repo}#{t}")
+        else:
+            raise SystemExit(f"gh-mine: cannot tell which issue {t!r} is (give -R OWNER/REPO or a URL)")
+    return refs
+
+
+def mine(ref: str, me: str) -> bool:
+    repo, n = ref.split("#")
+    data = json.loads(gh("issue", "view", n, "-R", repo, "--json", "author,assignees"))
+    return data["author"]["login"] == me or me in [a["login"] for a in data["assignees"]]
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    check = args[:1] == ["--check"]
+    argv = args[1:] if check else args
+    if len(argv) < 2 or argv[1] not in CHANGES.get(argv[0], ()):
+        return 0 if check else subprocess.run(["gh", *argv], check=False).returncode
+    allow, block, me = read_conf()
+    me = me or gh("api", "user", "-q", ".login")
+    verdicts = []
+    for ref in touched(argv):
+        if ref in block:
+            verdicts.append((ref, False, "on the block list"))
+        elif ref in allow:
+            verdicts.append((ref, True, "on the allow list"))
+        elif mine(ref, me):
+            verdicts.append((ref, True, f"{me} is author or assignee"))
+        else:
+            verdicts.append((ref, False, f"not {me}'s (not author or assignee); add `allow {ref}` to {CONF} if meant"))
+    ok = all(v for _, v, _ in verdicts)
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as f:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        f.write(
+            f"{stamp} {'run' if ok and not check else 'check' if check else 'BLOCKED'} gh {' '.join(argv)} :: "
+            + "; ".join(f"{r} {'ok' if v else 'no'} ({why})" for r, v, why in verdicts)
+            + "\n"
+        )
+    for ref, v, why in verdicts:
+        if not v or check:
+            print(f"gh-mine: {ref}: {'ok' if v else 'BLOCKED'}: {why}", file=sys.stderr)
+    if not ok:
+        return 3
+    return 0 if check else subprocess.run(["gh", *argv], check=False).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
