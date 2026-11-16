@@ -929,6 +929,21 @@ def cmd_pull(a) -> int:
                 print(f"- #{i['number']} {i['title'][:70]}  (updated {i['updated_at'][:10]})")
         print()
     if a.landed and worst == 0:
+        # landed means landed: every issue the plan creates must now exist (its card carries the marker)
+        plan = json.loads(plan_file.read_text())
+        made = {o["capture"] for o in plan["ops"] if o.get("capture")}
+        found = set()
+        for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
+            if path.endswith(".md") and not path.startswith("board/local/"):
+                name = landed_from((WORKTREE / path).read_text())
+                if name:
+                    found.add(name)
+        if made - found:
+            missing = ", ".join(sorted(made - found))
+            raise RuntimeError(
+                f"--landed: the plan has not landed (no issue yet for {missing}); "
+                "plan.json stays in outbox/. Did sync-state --run finish?"
+            )
         done = plan_file.with_name(f"landed-{json.loads(plan_file.read_text())['workboard'][:7]}.json")
         git("mv", "--", str(plan_file.relative_to(WORKTREE)), str(done.relative_to(WORKTREE)), cwd=WORKTREE)
         git("commit", "-q", "-m", f"board: plan landed ({done.name})\n\nAgent: {AGENT}", cwd=WORKTREE)

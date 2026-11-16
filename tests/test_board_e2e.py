@@ -324,6 +324,10 @@ def main():
     sh("add", "board", cwd=wt)
     sh("commit", "-qm", "plan", cwd=wt)
 
+    code, o, _e = board("pull", "--sources", str(sf), "--landed")
+    check(
+        "pull --landed before the run: refused, plan stays", code == 1 and "has not landed" in _e and plan_path.exists()
+    )
     # 4. sync-state, on "the laptop": its own copy of the plan (progress file next to it)
     laptop_plan = tmp / "laptop" / "plan.json"
     laptop_plan.parent.mkdir()
