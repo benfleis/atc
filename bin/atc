@@ -1133,7 +1133,7 @@ def relation(repo, local, remote):
 def branch_rows(repo):
     """One row per open PR of ours (by us, or from our fork, or with a local head-named branch), then scratch."""
     name = repo.name
-    _, me = None, gh_owner_repo(git_in(repo, "remote", "get-url", "origin"))[0]
+    _, me = None, gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[0]
     up_owner, up_repo = gh_owner_repo(
         git_in(repo, "remote", "get-url", "upstream") or git_in(repo, "remote", "get-url", "origin")
     )
@@ -1147,7 +1147,7 @@ def branch_rows(repo):
     )
     prs = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else []
     wts = worktrees(repo)
-    remote = "upstream" if git_in(repo, "remote", "get-url", "upstream") else "origin"
+    remote = next((r for r in ("upstream", "origin", "benfleis") if git_in(repo, "remote", "get-url", r)), "origin")
     # One for-each-ref instead of a rev-parse per PR (duckdb has hundreds of open PRs).
     heads = dict(
         line.split(" ", 1)[::-1]
