@@ -297,6 +297,10 @@ def main() -> int:
         else:
             rest.append(a)
     path = Path(rest[0]) if rest else Path(repo) / "board" / "outbox" / "plan.json"
+    if not path.exists():
+        raise SystemExit(
+            f"no plan at {path}: nothing to post (pull the checkout; the box writes a plan only when there is work)"
+        )
     plan = json.loads(path.read_text())
     # progress: ${XDG_STATE_HOME:-~/.local/state}/sync-state/ (the owner's norm for state); a
     # ~/atc/sync-state/ directory from before 2026-11-17 is still used if it exists
