@@ -726,6 +726,8 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
         new, old = parse_card(text), parse_card(mirror[path])
         label = f"#{n}"
         url = f"https://github.com/{R}/issues/{n}"
+        if new["title"] and new["title"] != old["title"]:
+            op(f"{label}: title -> {new['title']}", "issue", "edit", str(n), "-R", R, "--title", new["title"])
         if new["head"].get("Type") != old["head"].get("Type"):
             op(
                 f"{label}: type {old['head'].get('Type')} -> {new['head'].get('Type')}",
@@ -835,6 +837,11 @@ def cmd_plan(a) -> int:
         plan["manual"] += manual
         plan["notes"] += notes
     out = WORKTREE / "board" / "outbox" / "plan.json"
+    if not plan["ops"]:
+        for line in plan["manual"] + plan["notes"]:
+            print(f"{'by hand' if line in plan['manual'] else 'note'}: {line}")
+        print("# nothing to post; no plan.json written")
+        return 0
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(plan, indent=1) + "\n")
     steps = list(dict.fromkeys(o["step"] for o in plan["ops"]))

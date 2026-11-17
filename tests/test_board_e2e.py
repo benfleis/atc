@@ -170,6 +170,8 @@ def fake_gh(argv, stdin=None):
         i = GH[num(argv[2])]
         if flag("--type"):
             i["issueType"] = {"name": flag("--type")[0]}
+        if flag("--title"):
+            i["title"] = flag("--title")[0]
         i["assignees"] += flag("--add-assignee")
         if flag("--body-file"):
             i["body"] = stdin
@@ -275,6 +277,7 @@ def main():
 
     # 2. the owner's change on workboard: #20 becomes an epic, two new local cards under it
     t = c20.read_text()
+    t = t.replace("# Types generic", "# Types, per type")
     t = t.replace("Type: task", "Type: epic").replace("Status: In Progress", "Status: Long-running")
     t = t.replace("Subdomain: -", "Subdomain: CustomerA")
     t = t.replace("(local; written by the owner or the agents)", "Split per type.")
@@ -329,6 +332,7 @@ def main():
         and any("#20: Subdomain" in w for w in whys)
         and any("#20: body" in w for w in whys),
     )
+    check("plan: a title change is planned", any(w == "#20: title -> Types, per type" for w in whys))
     check(
         "plan: Done = close, after the fields",
         whys.index("local/done-one: Done = closed (the board moves it)")
@@ -494,13 +498,9 @@ def main():
 
     # 6. nothing left to push
     _code, _o, _e = board("plan", "--sources", str(sf))
-    plan2 = json.loads(plan_path.read_text())
-    check(
-        "second plan: only the by-hand Priority left, no ops",
-        plan2["ops"] == [],
-    )
-    if plan2["ops"]:
-        print("   left:", [op["why"] for op in plan2["ops"]])
+    check("second plan: nothing to post, no plan.json written", not plan_path.exists() and "nothing to post" in _o)
+    if plan_path.exists():
+        print("   left:", [op["why"] for op in json.loads(plan_path.read_text())["ops"]])
 
     # ---- sync-state allowlist ---------------------------------------------------------------
     blob = "a" * 40
@@ -661,7 +661,11 @@ def main():
     )
     home = tmp / "home"
     (home / "atc").mkdir(parents=True)
-    os.symlink(wt, home / "atc" / "tasks")  # ~/atc/tasks: the owner's checkout
+    fake_co = tmp / "checkout"  # ~/atc/tasks: the owner's checkout (here: the same objects, the plan as he got it)
+    (fake_co / "board" / "outbox").mkdir(parents=True)
+    (fake_co / "board" / "outbox" / "plan.json").write_text(laptop_plan.read_text())
+    os.symlink(repo / ".git", fake_co / ".git")
+    os.symlink(fake_co, home / "atc" / "tasks")
     old_home = os.environ.get("HOME")
     os.environ["HOME"] = str(home)
     try:

@@ -81,6 +81,7 @@ FLAGS = {  # per gh subcommand: the flags it may carry (True = takes a value)
         "--add-sub-issue": True,
         "--body-file": True,
         "--milestone": True,
+        "--title": True,
     },
     ("issue", "close"): {"-R": True, "--reason": True},
     ("project", "item-add"): {"--owner": True, "--url": True},
