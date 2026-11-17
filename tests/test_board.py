@@ -18,7 +18,7 @@ loader = importlib.machinery.SourceFileLoader("board", str(TOOL))
 b = importlib.util.module_from_spec(importlib.util.spec_from_loader("board", loader))
 loader.exec_module(b)
 FAILS, COUNT = [], [0]
-R = "duckdblabs/duckdb-internal"
+R = "example-org/tracker"
 AZ = "duckdb/duckdb-azure"
 
 SOURCES = f"""
@@ -28,7 +28,7 @@ reader = "gh-benfleis-ro"
 [[source]]
 name = "internal"
 repo = "{R}"
-project = "duckdblabs/43"
+project = "example-org/7"
 writer = "laptop:gh"
 visibility = "org"
 push = "owner"
@@ -71,7 +71,7 @@ def issue(n, title, typ=None, state="OPEN", body="", subs=(), board=True, parent
             {"number": s, "title": f"t{s}", "state": "OPEN", "issueType": None, "repository": {"nameWithOwner": repo}}
             for s in subs
         ],
-        "projects": [{"org": "duckdblabs", "number": 43, "title": "E", "fields": {"Status": "Owned"}}] if board else [],
+        "projects": [{"org": "example-org", "number": 7, "title": "E", "fields": {"Status": "Owned"}}] if board else [],
     }
 
 
@@ -124,7 +124,7 @@ def main():
     )
     check(
         "sources: project parsed, mirror per repo",
-        srcs[0].project == ("duckdblabs", 43) and srcs[1].mirror == f"refs/heads/remote/{AZ}",
+        srcs[0].project == ("example-org", 7) and srcs[1].mirror == f"refs/heads/remote/{AZ}",
     )
     check("sources: top-level reader is the default", all(x.reader == "gh-benfleis-ro" for x in srcs))
     check("sources: writer kept", [x.writer for x in srcs] == ["laptop:gh", "laptop:gh"])
@@ -141,7 +141,7 @@ def main():
         ('push = "anyone"', "unknown push policy"),
         ('visibility = "world"', "unknown visibility"),
         ('repo = "not-a-repo"', "bad repo"),
-        ('project = "duckdblabs"', "bad project"),
+        ('project = "example-org"', "bad project"),
     ):
         key = bad.split(" =")[0]
         text = "\n".join(bad if line.startswith(key + " =") else line for line in SOURCES.splitlines())
@@ -167,7 +167,7 @@ def main():
     # -- refs and slugs
     refs = b.body_refs(
         "see #12 and duckdb/duckdb-delta#309, [x](https://github.com/duckdb/unity_catalog/pull/159), "
-        "<https://github.com/duckdblabs/duckdb-internal/issues/10120>, [#5](https://github.com/a/b/issues/5), #12 again",
+        "<https://github.com/example-org/tracker/issues/10120>, [#5](https://github.com/a/b/issues/5), #12 again",
         R,
     )
     check(

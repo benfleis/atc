@@ -518,7 +518,8 @@ def parse_card(text: str) -> dict:
         i += 1
     sections, name, buf = {}, None, []
     for line in lines[i:]:
-        if line.startswith("## "):
+        # `## Board body` is always last and holds the issue body whole, `## ` headings included
+        if line.startswith("## ") and name != "Board body":
             if name:
                 sections[name] = "\n".join(buf).strip()
             name, buf = line[3:].strip(), []
@@ -698,10 +699,11 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
         ms = card["head"].get("Milestone", "-")
         if ms != "-":
             argv += ["--milestone", ms]
-        op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name}, capture=name)
+        long = bool(card["sections"].get("Body"))  # a long body (e.g. a proposal) goes along whole
+        op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name, "long": long}, capture=name)
         if src.project:
             # not `create --project`: the board's automation may add the issue first (it does for
-            # Epics), and then gh fails half way (#12016: no type, no parent). sync-state treats
+            # Epics), and then gh fails half way (seen: no type, no parent). sync-state treats
             # "already exists" on item-add as done.
             op(
                 f"{name}: add to project {src.project[0]}/{src.project[1]}",
@@ -752,7 +754,7 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
             if new["head"].get("Type") == "epic":
                 notes.append(
                     f"{label}: parent -> {new['head'].get('Parent')}: an epic is referenced from its parent's "
-                    "body (Engineering spec), not made a sub-issue; check that body names it"
+                    "body (the board's spec), not made a sub-issue; check that body names it"
                 )
             elif p_new and p_new[0] == R:
                 op(f"{label}: parent -> #{p_new[1]}", "issue", "edit", str(n), "-R", R, "--parent", str(p_new[1]))
@@ -1009,5 +1011,13 @@ def main(argv=None) -> int:
         return 1
 
 
+def run_main() -> int:
+    """main(), with the outcome as the last line (on stderr, so --json output stays JSON)."""
+    code = main()
+    what = " ".join(sys.argv[1:2]) or "board"
+    print(f"✅ board {what}: ok" if code == 0 else f"❌ board {what}: exit {code}", file=sys.stderr)
+    return code
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_main())

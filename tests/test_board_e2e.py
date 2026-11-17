@@ -29,9 +29,14 @@ def load(name, file):
 
 b = load("board", "board")
 ss = load("sync_state", "sync-state")
+_conf = Path(tempfile.mkdtemp()) / "sync-state.conf"
+_conf.write_text("repo example-org/tracker\nproject 7 example-org Workboard\n")
+os.environ["SYNC_STATE_CONF"] = str(_conf)
+ss.CONF = _conf
+ss.REPOS, ss.PROJECT = ss.read_conf()
 FAILS, COUNT = [], [0]
-R = "duckdblabs/duckdb-internal"
-PID = "PVT_kwDOBMFhrs4BGJwH"
+R = "example-org/tracker"
+PID = "PVT_example"
 
 
 def check(name, cond):
@@ -48,7 +53,7 @@ reader = "gh-benfleis-ro"
 [[source]]
 name = "internal"
 repo = "{R}"
-project = "duckdblabs/43"
+project = "example-org/7"
 writer = "laptop:gh"
 visibility = "org"
 push = "owner"
@@ -76,15 +81,22 @@ def mk(n, title, typ=None, body="", fields=None, assignees=("me",), parent=None,
         if parent
         else None,
         "subs": [],
-        "projects": [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": dict(fields or {})}],
+        "projects": [{"org": "example-org", "number": 7, "title": "Workboard", "fields": dict(fields or {})}],
     }
     if parent:
         GH[parent]["subs"].append(n)
 
 
-mk(10, "Epic FYQ3", "Epic", body="tasks: #20", fields={"Status": "Long-running", "Subdomain": "Databricks"})
+mk(10, "Epic Q3", "Epic", body="tasks: #20", fields={"Status": "Long-running", "Subdomain": "CustomerA"})
 mk(20, "Types generic", None, body="old text", fields={"Status": "In Progress"})
-mk(21, "Interval", None, body="intervals", fields={"Status": "In Progress"}, parent=20)
+mk(
+    21,
+    "Interval",
+    None,
+    body="intervals\n\n## Notable Outstanding Issues\n\n- one\n- two",
+    fields={"Status": "In Progress"},
+    parent=20,
+)
 
 
 def issue_view(n):
@@ -113,12 +125,12 @@ def fake_ro(reader, *args):
         opts = lambda *xs: [{"id": x, "name": x} for x in xs]
         return {
             "id": PID,
-            "title": "Engineering",
+            "title": "Workboard",
             "fields": {
                 "nodes": [
                     {"name": "Status", "options": opts("Backlog", "TODO", "In Progress", "Long-running", "Done")},
-                    {"name": "Subdomain", "options": opts("Databricks", "Azure")},
-                    {"name": "Customer", "options": opts("Databricks")},
+                    {"name": "Subdomain", "options": opts("CustomerA", "Azure")},
+                    {"name": "Customer", "options": opts("CustomerA")},
                     {"name": "Priority", "options": []},
                 ]
             },
@@ -148,8 +160,8 @@ def fake_gh(argv, stdin=None):
             parent=num(flag("--parent")[0]) if flag("--parent") else None,
         )
         GH[n]["projects"] = (
-            [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": {}}]
-            if flag("--project") == ["Engineering"]
+            [{"org": "example-org", "number": 7, "title": "Workboard", "fields": {}}]
+            if flag("--project") == ["Workboard"]
             else []
         )
         GH[n]["milestone"] = {"title": flag("--milestone")[0]} if flag("--milestone") else None
@@ -179,7 +191,7 @@ def fake_gh(argv, stdin=None):
         return ""
     if argv[:2] == ["project", "item-add"]:
         i = GH[num(flag("--url")[0])]
-        i["projects"] = i["projects"] or [{"org": "duckdblabs", "number": 43, "title": "Engineering", "fields": {}}]
+        i["projects"] = i["projects"] or [{"org": "example-org", "number": 7, "title": "Workboard", "fields": {}}]
         return ""
     if argv[:2] == ["project", "item-edit"]:
         if not argv[2].isdigit() or "--project-id" in argv:  # what gh 2.102 says about by-name edits
@@ -264,7 +276,7 @@ def main():
     # 2. the owner's change on workboard: #20 becomes an epic, two new local cards under it
     t = c20.read_text()
     t = t.replace("Type: task", "Type: epic").replace("Status: In Progress", "Status: Long-running")
-    t = t.replace("Subdomain: -", "Subdomain: Databricks")
+    t = t.replace("Subdomain: -", "Subdomain: CustomerA")
     t = t.replace("(local; written by the owner or the agents)", "Split per type.")
     t = t.replace(
         f"- [ ] github:{R}#21 (task, sub-issue) Interval",
@@ -273,11 +285,11 @@ def main():
     c20.write_text(t)
     (wt / "board/local").mkdir()
     (wt / "board/local/done-one.md").write_text(
-        f"# Done one\n\nType: task\nBoard: new github:{R}\nStatus: Done\nSubdomain: Databricks\nAssignees: me\n"
+        f"# Done one\n\nType: task\nBoard: new github:{R}\nStatus: Done\nSubdomain: CustomerA\nAssignees: me\n"
         f"Parent: github:{R}#20\n\n## tl;dr\n\nIt is done.\n"
     )
     (wt / "board/local/later.md").write_text(
-        f"# Later\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nPriority: 3 - Goal\nSubdomain: Databricks\n"
+        f"# Later\n\nType: task\nBoard: new github:{R}\nStatus: Backlog\nPriority: 3 - Goal\nSubdomain: CustomerA\n"
         f"Parent: github:{R}#20\n\n## tl;dr\n\nNot now.\n"
     )
     (wt / "board/local/grandchild.md").write_text(
@@ -291,6 +303,12 @@ def main():
         f"# Waiting\n\nType: task\nBoard: held github:{R} (wave 2)\nStatus: TODO\nParent: local:done-one\n\n"
         "## tl;dr\n\nLater.\n"
     )
+    c21 = next(wt.glob(f"board/{R}/issue-21--*.md"))
+    c21.write_text(c21.read_text().replace("(local; written by the owner or the agents)", "Interval status."))
+    (wt / "board/local/prop.md").write_text(
+        f"# Proposal X\n\nType: proposal\nBoard: new github:{R}\nStatus: In Progress\nAssignees: me\n\n"
+        "## tl;dr\n\nShort.\n\n## Body\n\n### Goals\n\nThe whole PRD text.\n"
+    )
     sh("add", "board", cwd=wt)
     sh("commit", "-qm", "split", cwd=wt)
 
@@ -303,7 +321,7 @@ def main():
     plan_path = wt / "board/outbox/plan.json"
     plan = json.loads(plan_path.read_text())
     whys = [op["why"] for op in plan["ops"]]
-    check("plan: creates the three plannable local cards", sum(w.startswith("create local/") for w in whys) == 3)
+    check("plan: creates the four plannable local cards", sum(w.startswith("create local/") for w in whys) == 4)
     check(
         "plan: #20 type, Status, Subdomain, body",
         any("#20: type" in w for w in whys)
@@ -314,7 +332,7 @@ def main():
     check(
         "plan: Done = close, after the fields",
         whys.index("local/done-one: Done = closed (the board moves it)")
-        > whys.index("local/done-one: Subdomain - -> Databricks"),
+        > whys.index("local/done-one: Subdomain - -> CustomerA"),
     )
     check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
     gc_op = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
@@ -326,7 +344,12 @@ def main():
         and plan["ops"][gi + 1]["gh"][:2] == ["project", "item-add"]
         and not any("Milestone" in m for m in plan["manual"]),
     )
-    check("plan: one step per card", len({op["step"] for op in plan["ops"]}) == 4)
+    check("plan: one step per card", len({op["step"] for op in plan["ops"]}) == 6)
+    e21 = next(op for op in plan["ops"] if op.get("expect", {}).get("number") == 21)
+    full = "intervals\n\n## Notable Outstanding Issues\n\n- one\n- two"
+    check("plan: a body with ## headings is guarded whole", e21["expect"]["body_sha256"] == b.body_sha(full))
+    prop = next(op for op in plan["ops"] if op.get("capture") == "local/prop")
+    check("plan: a card with ## Body posts it whole", prop["body"].get("long") is True)
     creates = [op["capture"] for op in plan["ops"] if op.get("capture")]
     gc = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
     check(
@@ -342,7 +365,7 @@ def main():
         "plan: a held card is not created, with a note",
         "local/waiting" not in creates and any("local/waiting: held (wave 2)" in n for n in plan["notes"]),
     )
-    check("plan: touches lists the cards", len(plan["touches"]) == 4)
+    check("plan: touches lists the cards", len(plan["touches"]) == 6)
     check(
         "plan: no content, bodies by card blob",
         "Split per type." not in plan_path.read_text()
@@ -394,9 +417,9 @@ def main():
         builtins.input = builtins_input
     check(
         "re-run: no second issue; item-add 'already exists' counts as done",
-        code == 0 and len([n for n in GH if n > 21]) == 3 and not FAIL_ONCE,
+        code == 0 and len([n for n in GH if n > 21]) == 4 and not FAIL_ONCE,
     )
-    check("sync-state asks once per step", len(prompts) == 5 and all("step" in p for p in prompts))
+    check("sync-state asks once per step", len(prompts) == 7 and all("step" in p for p in prompts))
     check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
     check(
         "GitHub: #20 is an epic, Long-running, body has the section",
@@ -407,15 +430,15 @@ def main():
     )
     new = [n for n in GH if n > 21]
     check(
-        "GitHub: three new issues, two under #20, one under done-one, one closed",
-        len(new) == 3
-        and sorted(GH[n]["parent"]["number"] for n in new) == sorted([20, 20, min(new)])
-        and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN", "OPEN"],
+        "GitHub: four new issues, two under #20, one under done-one, one closed",
+        len(new) == 4
+        and sorted((GH[n]["parent"] or {}).get("number", 0) for n in new) == sorted([0, 20, 20, min(new)])
+        and sorted(GH[n]["state"] for n in new) == ["CLOSED", "OPEN", "OPEN", "OPEN"],
     )
     code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     check(
         "sync-state rerun: nothing repeated",
-        code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 3,
+        code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 4,
     )
 
     # the closed one is not assigned-open any more; give the open one an assignee so it is in scope
@@ -423,6 +446,22 @@ def main():
     # 5. pull --landed
     code, o, _e = board("pull", "--sources", str(sf), "--landed")
     check("pull --landed: ok", code == 0)
+    check(
+        "## body splice: headings kept, summary on top",
+        "## Notable Outstanding Issues" in GH[21]["body"]
+        and "- two" in GH[21]["body"]
+        and "Interval status." in GH[21]["body"],
+    )
+    pn = next(n for n, i in GH.items() if "atc:card local/prop" in (i["body"] or ""))
+    check(
+        "long body posted whole, summary in its section",
+        "The whole PRD text." in GH[pn]["body"] and b.card_tldr(GH[pn]["body"]) == "Short.",
+    )
+    pc = next(wt.glob(f"board/{R}/issue-{pn}--*.md")).read_text()
+    check(
+        "landed proposal card: tl;dr is the summary, the PRD in the board body",
+        "## tl;dr\n\nShort.\n" in pc and "The whole PRD text." in pc.split("## Board body", 1)[1],
+    )
     files = sh("ls-files", "board", cwd=wt).split()
     left = sorted(p.name for p in (wt / "board/local").glob("*.md")) if (wt / "board/local").exists() else []
     check("only the unplanned local cards stay", left == ["orphan.md", "waiting.md"])
@@ -436,12 +475,13 @@ def main():
     check(
         "landed local cards gone, issue cards there",
         sum(f.startswith("board/local/") for f in files) == 2
-        and sum(f.startswith(f"board/{R}/issue-") for f in files) == 6,
+        and sum(f.startswith(f"board/{R}/issue-") for f in files) == 7,
     )
     t20 = c20.read_text()
     check(
         "#20 card: refs to the new issues, no local: left",
-        "local:" not in t20 and all(f"github:{R}#{n}" in t20 for n in new if GH[n]["parent"]["number"] == 20),
+        "local:" not in t20
+        and all(f"github:{R}#{n}" in t20 for n in new if (GH[n]["parent"] or {}).get("number") == 20),
     )
     later = next(wt.glob(f"board/{R}/issue-*--later.md")).read_text()
     check("new card carries its tl;dr from the issue body", "## tl;dr\n\nNot now." in later)
@@ -480,9 +520,9 @@ def main():
             [
                 "project",
                 "item-edit",
-                "43",
+                "7",
                 "--owner",
-                "duckdblabs",
+                "example-org",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -520,7 +560,7 @@ def main():
             [
                 "project",
                 "item-edit",
-                "43",
+                "7",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -536,7 +576,7 @@ def main():
                 "item-edit",
                 "44",
                 "--owner",
-                "duckdblabs",
+                "example-org",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -550,9 +590,9 @@ def main():
             [
                 "project",
                 "item-edit",
-                "43",
+                "7",
                 "--owner",
-                "duckdblabs",
+                "example-org",
                 "--url",
                 f"https://github.com/{R}/issues/5",
                 "--field",
@@ -563,7 +603,7 @@ def main():
             "a field not on the list",
         ),
         (
-            ["project", "item-add", "44", "--owner", "duckdblabs", "--url", f"https://github.com/{R}/issues/5"],
+            ["project", "item-add", "44", "--owner", "example-org", "--url", f"https://github.com/{R}/issues/5"],
             "project 44",
         ),
         (["issue", "close", "{local/nope}", "-R", R], "a placeholder nobody created"),
@@ -589,8 +629,8 @@ def main():
         refused(["issue", "create", "-R", R, "--title", "x", "--project", "DevRel"]),
     )
     check(
-        "allow: --project Engineering and --milestone at create",
-        not refused(["issue", "create", "-R", R, "--title", "x", "--project", "Engineering", "--milestone", "v2.0.1"]),
+        "allow: --project Workboard and --milestone at create",
+        not refused(["issue", "create", "-R", R, "--title", "x", "--project", "Workboard", "--milestone", "v2.0.1"]),
     )
     check("allow: --parent of an issue created earlier in the plan", not refused(mk_child, captured={"local/p"}))
     check("refuse: --parent of an issue not created in the plan", refused(mk_child))
@@ -629,6 +669,20 @@ def main():
     finally:
         os.environ["HOME"] = old_home or ""
     check("defaults: ~/atc/tasks and its board/outbox/plan.json", code == 0 and "operations" in o)
+    old_main = ss.main
+    ss.main = lambda: (_ for _ in ()).throw(SystemExit("  gh failed (1): boom"))
+    o = io.StringIO()
+    with redirect_stdout(o):
+        code = ss.run_main()
+    ss.main = old_main
+    check("a stop ends with a ❌ line", code == 1 and o.getvalue().strip().splitlines()[-1].startswith("❌"))
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
+    check("a clean dry run ends with a ✅ line", o.strip().splitlines()[-1].startswith("✅"))
+    os.environ["SYNC_STATE_CONF"] = str(tmp / "no-such.conf")
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
+    check("no sync-state.conf: refused (the plan cannot name its own repos)", code != 0 and "needs `repo" in str(code))
+    os.environ["SYNC_STATE_CONF"] = str(_conf)
+    ss.CONF = _conf
     bad_plan = tmp / "bad.json"
     bad_plan.write_text(json.dumps({"workboard": "abc", "ops": [{"why": "x", "gh": ["api", "user"]}]}))
     code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(bad_plan)])

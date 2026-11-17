@@ -208,11 +208,11 @@ def main():
             refused(g.check_request, m, "https://api.github.com/repos/a/b/issues/1", b"{}"),
         )
     for path in (
-        "/orgs/duckdblabs/projectsV2/43",
-        "/orgs/duckdblabs/projects",
+        "/orgs/example-org/projectsV2/7",
+        "/orgs/example-org/projects",
         "/projects/columns/1",
         "/users/me/projectsV2/3/items",
-        "/ORGS/duckdblabs/Projects",
+        "/ORGS/example-org/Projects",
     ):
         for m in ("POST", "PATCH", "PUT", "DELETE"):
             check(f"{m} {path} refused", refused(g.check_request, m, "https://api.github.com" + path, b"{}"))
@@ -222,7 +222,7 @@ def main():
     )
     check(
         "GET a project path is allowed",
-        not refused(g.check_request, "GET", "https://api.github.com/orgs/duckdblabs/projectsV2/43", None),
+        not refused(g.check_request, "GET", "https://api.github.com/orgs/example-org/projectsV2/7", None),
     )
     check("GET with a body refused", refused(g.check_request, "GET", "https://api.github.com/user", b"x"))
     check("other host refused", refused(g.check_request, "GET", "https://evil.example/user", None))
@@ -328,7 +328,7 @@ def main():
             }
         }
     }
-    code, out, _, fake = run(["project-items", "duckdblabs", "43"], [(200, {}, proj)])
+    code, out, _, fake = run(["project-items", "example-org", "7"], [(200, {}, proj)])
     sent = json.loads(fake.seen[0][3])
     check(
         "project-items: one POST with the built-in query",
@@ -339,13 +339,13 @@ def main():
         json.loads(out)[0]["fields"] == {"Status": "In Progress", "Milestone": "v2.0.2"},
     )
     code, out, _, fake = run(
-        ["project-fields", "duckdblabs", "43"], [(200, {}, {"data": {"organization": {"projectV2": {"title": "E"}}}})]
+        ["project-fields", "example-org", "7"], [(200, {}, {"data": {"organization": {"projectV2": {"title": "E"}}}})]
     )
     check("project-fields: built-in query", code == 0 and json.loads(fake.seen[0][3])["query"] == g.PROJECT_FIELDS)
-    code, _, err, _ = run(["project-items", "duck labs", "43"])
+    code, _, err, _ = run(["project-items", "duck labs", "7"])
     check("bad org refused", code == 2)
     code, _, err, _ = run(
-        ["project-items", "duckdblabs", "43"], [(200, {}, {"data": {"organization": {"projectV2": None}}})]
+        ["project-items", "example-org", "7"], [(200, {}, {"data": {"organization": {"projectV2": None}}})]
     )
     check("invisible project: exit 1", code == 1 and "not visible" in err)
     iss = {
@@ -360,7 +360,7 @@ def main():
                     "projectItems": {
                         "nodes": [
                             {
-                                "project": {"number": 43, "title": "Engineering", "owner": {"login": "duckdblabs"}},
+                                "project": {"number": 7, "title": "Workboard", "owner": {"login": "example-org"}},
                                 "fieldValues": {"nodes": [{"name": "Owned", "field": {"name": "Status"}}]},
                             }
                         ]
@@ -369,14 +369,14 @@ def main():
             }
         }
     }
-    code, out, _, fake = run(["issue-fields", "duckdblabs/duckdb-internal", "7"], [(200, {}, iss)])
+    code, out, _, fake = run(["issue-fields", "example-org/tracker", "7"], [(200, {}, iss)])
     sent = json.loads(fake.seen[0][3])
     got = json.loads(out)
     check(
         "issue-fields: built-in query, owner/repo/number vars",
         code == 0
         and sent["query"] == g.ISSUE_FIELDS
-        and sent["variables"] == {"owner": "duckdblabs", "repo": "duckdb-internal", "number": 7},
+        and sent["variables"] == {"owner": "example-org", "repo": "tracker", "number": 7},
     )
     check(
         "issue-fields flattens projects and people",
@@ -388,9 +388,7 @@ def main():
     check("issue-fields: invisible issue exit 1", code == 1 and "not visible" in err)
     check("issue-fields bad repo refused", run(["issue-fields", "a", "1"])[0] == 2)
     for verb in ("issue", "comments", "sub-issues"):
-        code, _, _, fake = run(
-            [verb, "duckdblabs/duckdb-internal", "7"], [(200, {}, [] if verb != "issue" else {"n": 7})]
-        )
+        code, _, _, fake = run([verb, "example-org/tracker", "7"], [(200, {}, [] if verb != "issue" else {"n": 7})])
         check(f"{verb}: GET only", code == 0 and all(s[0] == "GET" for s in fake.seen))
     check("bad OWNER/REPO refused", run(["issue", "a/..", "1"])[0] == 2)
     code, out, _, fake = run(["search", "involves:me", "--max", "1"], [(200, {}, {"items": [{"n": 1}, {"n": 2}]})])
@@ -415,7 +413,7 @@ def main():
     code, _, _, fake = run(["issue", "a/b", "1"], [(302, {"Location": "https://evil.example/steal"}, b"")])
     check("cross-host redirect refused, not requested", code == 2 and len(fake.seen) == 1)
     code, _, _, fake = run(
-        ["project-items", "duckdblabs", "43"], [(307, {"Location": "https://api.github.com/graphql"}, b"")]
+        ["project-items", "example-org", "7"], [(307, {"Location": "https://api.github.com/graphql"}, b"")]
     )
     check("redirect of a POST refused (no replay)", code == 2 and len(fake.seen) == 1)
     code, _, _, fake = run(["issue", "a/b", "1"], [(301, {"Location": "/r"}, b"")] * 5)

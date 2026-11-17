@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "bin" / "gh-mine"
-R = "duckdblabs/duckdb-internal"
+R = "example-org/tracker"
 FAILS, COUNT = [], [0]
 
 
@@ -63,9 +63,9 @@ print("ran"); sys.exit(0)
     code, out, ran = run(
         "project",
         "item-edit",
-        "43",
+        "7",
         "--owner",
-        "duckdblabs",
+        "example-org",
         "--url",
         f"https://github.com/{R}/issues/4",
         "--field",
@@ -75,11 +75,11 @@ print("ran"); sys.exit(0)
     )
     check("project field on someone else's issue: blocked", code == 3 and not ran)
     code, out, ran = run(
-        "project", "item-edit", "43", "--owner", "duckdblabs", "--url", "{local/x}", "--field", "S", "--value", "v"
+        "project", "item-edit", "7", "--owner", "example-org", "--url", "{local/x}", "--field", "S", "--value", "v"
     )
     check(
         "--check of an issue the plan creates: allowed",
-        run("--check", "project", "item-edit", "43", "--url", "{local/x}")[0] == 0,
+        run("--check", "project", "item-edit", "7", "--url", "{local/x}")[0] == 0,
     )
     (home / "gh-mine.conf").write_text(f"allow {R}#3  # Carlo's release epic\nblock {R}#1\n")
     code, out, ran = run("issue", "create", "-R", R, "--title", "x", "--parent", "3")

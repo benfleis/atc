@@ -21,7 +21,7 @@ b = importlib.util.module_from_spec(importlib.util.spec_from_loader("board", loa
 sys.modules["board"] = b
 loader.exec_module(b)
 FAILS, COUNT = [], [0]
-R = "duckdblabs/duckdb-internal"
+R = "example-org/tracker"
 
 SOURCES = f"""
 user = "me"
@@ -30,7 +30,7 @@ reader = "gh-benfleis-ro"
 [[source]]
 name = "internal"
 repo = "{R}"
-project = "duckdblabs/43"
+project = "example-org/7"
 writer = "laptop:gh"
 visibility = "org"
 push = "owner"

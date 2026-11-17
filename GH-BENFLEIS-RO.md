@@ -1,7 +1,7 @@
 # gh-benfleis-ro: read the owner's board with his token, never write
 
-`bin/gh-benfleis-ro` lets agents on the box read the Engineering board
-(`duckdblabs/projects/43`) and its items' issues with the owner's token, for the
+`bin/gh-benfleis-ro` lets agents on the box read the owner's work board
+(an org ProjectV2, `<org>/projects/<N>`) and its items' issues with the owner's token, for the
 workflow's inbound pull (`state/tasks/atc/workflow-design/DESIGN.md` §7). The token may
 carry write scopes for now, until a read-only one replaces it. **Writing to the
 boards is strictly forbidden** (owner, 2026-11-13); the tool refuses every write.
@@ -64,8 +64,8 @@ install -d -m 700 ~/.local/state/gh-benfleis-ro
 install -m 600 /dev/null ~/.local/state/gh-benfleis-ro/token
 $EDITOR ~/.local/state/gh-benfleis-ro/token      # paste the token, one line
 /opt/workspace/config/atc/bin/gh-benfleis-ro whoami
-/opt/workspace/config/atc/bin/gh-benfleis-ro project-fields duckdblabs 43
-/opt/workspace/config/atc/bin/gh-benfleis-ro project-items duckdblabs 43 --max 3
+/opt/workspace/config/atc/bin/gh-benfleis-ro project-fields <org> <N>
+/opt/workspace/config/atc/bin/gh-benfleis-ro project-items <org> <N> --max 3
 ```
 
 Check: `whoami` shows `benfleis` and its scopes (with the write warning while the token

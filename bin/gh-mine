@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gh-mine: run a gh command only if every issue it changes is the owner's own work.
 
-  gh-mine [--check] <gh args...>      e.g. gh-mine issue edit 11906 -R duckdblabs/duckdb-internal --type Epic
+  gh-mine [--check] <gh args...>      e.g. gh-mine issue edit 123 -R example-org/tracker --type Epic
 
 For commands that change issues (issue create / edit / close / reopen / comment / delete /
 transfer / lock / pin, project item-add / item-edit / item-archive / item-delete), every issue the
@@ -152,7 +152,10 @@ def main() -> int:
         if not v or check:
             print(f"gh-mine: {ref}: {'ok' if v else 'BLOCKED'}: {why}", file=sys.stderr)
     if not ok:
+        print(f"❌ gh-mine: blocked, nothing ran: gh {' '.join(argv[:2])}", file=sys.stderr)
         return 3
+    if check:
+        print(f"✅ gh-mine: would run: gh {' '.join(argv[:2])}", file=sys.stderr)
     return 0 if check else subprocess.run(["gh", *argv], check=False).returncode
 
 
