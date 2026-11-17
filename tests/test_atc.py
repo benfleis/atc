@@ -381,12 +381,16 @@ def main():
         run("done", "infra/2026-10-23: Earlier question", "A", "--as", "A1")
 
         # order: by frecency score, ties by name. Far enough ahead, every event is out of the window.
-        far = "2026-12-01T12:00:00Z"
+        # The commits above carry today's real time, so "far" is relative to it, not a fixed date
+        # (the fixed 2026-12-01 fell inside the 14-day window from 2026-11-17 on).
+        far_t = time.time() + 30 * 86400
+        far = time.strftime("%Y-%m-%dT12:00:00Z", time.gmtime(far_t))
+        minus_3d = time.strftime("%Y-%m-%dT12:00:00Z", time.gmtime(far_t - 3 * 86400))  # one half-life before far
         assert [(r["topic"], r["score"]) for r in topics(ATC_NOW=far)] == [("infra", 0), ("ops", 0), ("web", 0)]
         (root / "ops" / "TODO.md").open("a").write("\nowner edit\n")
         git("commit", "-q", "-m", "docs(ops): owner", "--", "ops/TODO.md", extra=dated(far))  # me, now: 3
         (root / "web" / "TODO.md").open("a").write("\nowner edit\n")
-        git("commit", "-q", "-m", "docs(web): owner", "--", "web/TODO.md", extra=dated("2026-11-28T12:00:00Z"))  # 3/2
+        git("commit", "-q", "-m", "docs(web): owner", "--", "web/TODO.md", extra=dated(minus_3d))  # 3/2
         run("note", "infra", "Agent note", "--as", "A1", extra=dated(far))  # agent tool event: 1
         (review / "late.md").write_text("x\n")
         run("commit", "reviews/2026-10-17/A1", "-m", "docs: no topic", "--as", "A1", extra=dated(far))  # no topic
