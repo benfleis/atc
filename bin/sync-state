@@ -124,6 +124,9 @@ def body_for(op: dict, repo: str, current: str) -> str:
     if START in current and END in current:
         pre, rest = current.split(START, 1)
         return f"{pre}{summary}{rest.split(END, 1)[1]}".rstrip()
+    m = re.search(r"<!-- atc:card local/[\w.-]+ -->", current)
+    if m:  # made by this script from a local card: the old tl;dr is the text above the marker
+        return f"{summary}\n\n{current[m.start() :]}".rstrip()
     return f"{summary}\n\n{current.rstrip()}".rstrip()
 
 

@@ -655,6 +655,22 @@ def main():
     card = "# T\n\nType: task\n\n## tl;dr\n\nLine one.\nLine two.\n\n## Children\n\n- x\n"
     check("laptop tl;dr extraction", ss.tldr(card) == "Line one.\nLine two.")
     spliced = f"{ss.START}\n### Summary\n\nLine one.\n{ss.END}\n\nold"
+    marker_form = "Old summary.\n\n<!-- atc:card local/x -->"
+    op = {"body": {"card": "board/x.md", "blob": "0" * 40, "mode": "splice"}}
+    real_run = ss.subprocess.run
+    ss.subprocess.run = lambda *a, **k: type("R", (), {"returncode": 0, "stdout": card, "stderr": ""})()
+    try:
+        new_body = ss.body_for(op, "/nonexistent", marker_form)
+    finally:
+        ss.subprocess.run = real_run
+    check(
+        "splice on a marker-form body: one summary, the old one gone, marker kept",
+        new_body.count("### Summary") == 1
+        and "Old summary." not in new_body
+        and new_body.endswith("<!-- atc:card local/x -->")
+        and b.card_tldr(new_body) == "Line one.\nLine two.",
+    )
+    check("box splice agrees on a marker-form body", b.with_section(marker_form, "Line one.\nLine two.") == new_body)
     check(
         "splice reads back on the box",
         b.card_tldr(spliced) == "Line one." and b.with_section("old", "Line one.") == spliced,

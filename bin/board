@@ -557,6 +557,9 @@ def with_section(body: str, tldr: str) -> str:
         pre, rest = body.split(SECTION_START, 1)
         post = rest.split(SECTION_END, 1)[1]
         return f"{pre}{section}{post}".rstrip()
+    m = _MARK.search(body)
+    if m:  # created from a local card: the old tl;dr above the marker is replaced
+        return f"{section}\n\n{body[m.start() :]}".rstrip()
     return f"{section}\n\n{body}".rstrip()
 
 
