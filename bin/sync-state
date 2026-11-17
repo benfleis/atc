@@ -161,11 +161,59 @@ def check(op: dict, captured: set) -> list:
 GH = os.environ.get("SYNC_STATE_GH", "gh")  # e.g. ~/atc/gh-mine: only the owner's own issues
 
 
-def gh(argv: list, stdin=None) -> str:
+ALREADY = "Content already exists in this project"  # item-add of an item the board already holds
+
+
+class GhFailed(Exception):
+    def __init__(self, code, out, err):
+        super().__init__(f"gh failed ({code}): {err.strip()}")
+        self.out, self.err = out, err
+
+
+def run_gh(argv: list, stdin=None):
     r = subprocess.run([GH, *argv], input=stdin, capture_output=True, text=True, check=False)
-    if r.returncode != 0:
-        raise SystemExit(f"gh failed ({r.returncode}): {r.stderr.strip()}")
-    return r.stdout.strip()
+    return r.returncode, r.stdout, r.stderr
+
+
+def gh(argv: list, stdin=None) -> str:
+    code, out, err = run_gh(argv, stdin)
+    if code != 0:
+        if argv[:2] == ["project", "item-add"] and ALREADY in err:
+            return "already on the board"  # the board's automation added it first: done
+        raise GhFailed(code, out, err)
+    return out.strip()
+
+
+def find_created(op: dict, failure: GhFailed):
+    """After a failed `issue create`: the issue it made anyway, from gh's output or by the card's
+    marker in the owner's newest issues of the repo. None if there is none."""
+    m = re.search(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+", failure.out + failure.err)
+    if m:
+        return m.group(0)
+    repo = op["gh"][op["gh"].index("-R") + 1]
+    marker = f"<!-- atc:card {op['body']['marker']} -->" if "body" in op else None
+    if not marker:
+        return None
+    try:
+        recent = json.loads(
+            gh(["issue", "list", "-R", repo, "--author", "@me", "--state", "all", "-L", "30", "--json", "url,body"])
+        )
+    except GhFailed:
+        return None
+    return next((i["url"] for i in recent if marker in (i.get("body") or "")), None)
+
+
+def repair_hint(op: dict, url: str) -> str:
+    """The parts of a create that may be missing after a partial failure, as one gh issue edit."""
+    argv, out = op["gh"], ["gh", "issue", "edit", url]
+    for flag, edit in (
+        ("--type", "--type"),
+        ("--parent", "--parent"),
+        ("--assignee", "--add-assignee"),
+        ("--milestone", "--milestone"),
+    ):
+        out += [x for i, a in enumerate(argv) if a == flag for x in (edit, argv[i + 1])]
+    return " ".join(out)
 
 
 def main() -> int:
@@ -267,7 +315,20 @@ def main() -> int:
         for i in idx:
             op = plan["ops"][i]
             argv = [PLACEHOLDER.sub(lambda m: state["urls"][m.group(1)], a) for a in op["gh"]]
-            out = gh(argv, bodies.get(i))
+            try:
+                out = gh(argv, bodies.get(i))
+            except GhFailed as failure:
+                url = find_created(op, failure) if op.get("capture") else None
+                if url:  # created anyway: record it, so a re-run never makes a second one
+                    state["urls"][op["capture"]] = url
+                    state["done"].append(i)
+                    state_path.write_text(json.dumps(state, indent=1) + "\n")
+                    raise SystemExit(
+                        f"  {failure}\n  but the issue exists: {url} (recorded as done).\n"
+                        f"  Check what the create did not set, e.g.:\n    {repair_hint(op, url)}\n"
+                        "  then re-run; it continues after this command."
+                    ) from None
+                raise SystemExit(f"  {failure}") from None
             if op.get("capture"):
                 url = out.splitlines()[-1].strip()
                 if not ISSUE_URL.match(url):

@@ -698,10 +698,21 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
         ms = card["head"].get("Milestone", "-")
         if ms != "-":
             argv += ["--milestone", ms]
-        if src.project and proj and proj.get("title"):
-            argv += ["--project", proj["title"]]  # added to the board in the same call
         op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name}, capture=name)
         if src.project:
+            # not `create --project`: the board's automation may add the issue first (it does for
+            # Epics), and then gh fails half way (#12016: no type, no parent). sync-state treats
+            # "already exists" on item-add as done.
+            op(
+                f"{name}: add to project {src.project[0]}/{src.project[1]}",
+                "project",
+                "item-add",
+                str(src.project[1]),
+                "--owner",
+                src.project[0],
+                "--url",
+                ph,
+            )
             set_fields(ph, card["head"], None, name)
     # 2. existing issues whose card changed against the mirror
     for path, text in sorted(cards.items()):

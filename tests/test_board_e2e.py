@@ -161,6 +161,9 @@ def fake_gh(argv, stdin=None):
         i["assignees"] += flag("--add-assignee")
         if flag("--body-file"):
             i["body"] = stdin
+        for p in flag("--parent"):
+            i["parent"] = {"number": num(p), "title": "", "state": "OPEN", "repository": {"nameWithOwner": R}}
+            GH[num(p)]["subs"].append(i["number"])
         for s in flag("--add-sub-issue"):
             GH[int(s)]["parent"] = {
                 "number": i["number"],
@@ -184,6 +187,33 @@ def fake_gh(argv, stdin=None):
         GH[num(flag("--url")[0])]["projects"][0]["fields"][flag("--field")[0]] = flag("--value")[0]
         return ""
     raise AssertionError(argv)
+
+
+FAIL_ONCE = {}  # what -> error text, for one call
+
+
+def fake_run_gh(argv, stdin=None):
+    """gh as a process: (code, stdout, stderr), with the failures GitHub showed."""
+    if argv[:2] == ["issue", "create"] and FAIL_ONCE.pop("create-partial", None):
+        url = fake_gh(argv, stdin)
+        n = int(url.rsplit("/", 1)[1])
+        if GH[n]["parent"]:
+            GH[GH[n]["parent"]["number"]]["subs"].remove(n)
+        GH[n]["parent"], GH[n]["issueType"] = None, None  # gh stopped half way (#12016)
+        return 1, "", "GraphQL: Content already exists in this project (add_000)"
+    if argv[:2] == ["issue", "list"]:
+        return (
+            0,
+            json.dumps([{"url": f"https://github.com/{R}/issues/{n}", "body": i["body"]} for n, i in GH.items()]),
+            "",
+        )
+    if argv[:2] == ["project", "item-add"] and FAIL_ONCE.pop("already", None):
+        fake_gh(argv, stdin)
+        return 1, "", "GraphQL: Content already exists in this project (add_000)"
+    try:
+        return 0, fake_gh(argv, stdin) + "\n", ""
+    except SystemExit as e:
+        return 1, "", str(e)
 
 
 def run_main(mod, argv):
@@ -216,7 +246,7 @@ def main():
     b.TASKS, b.WORKTREE = repo, tmp / "workboard"
     wt = b.WORKTREE
     b.ro = fake_ro
-    ss.gh = fake_gh
+    ss.run_gh = fake_run_gh
     sf = tmp / "sources.toml"
     sf.write_text(SOURCES)
 
@@ -288,11 +318,12 @@ def main():
     )
     check("plan: Priority by hand", any("Priority" in m for m in plan["manual"]))
     gc_op = next(op for op in plan["ops"] if op.get("capture") == "local/grandchild")
+    gi = plan["ops"].index(gc_op)
     check(
-        "plan: Milestone and project set at create, no item-add",
+        "plan: Milestone at create; no --project at create, item-add right after",
         "--milestone" in gc_op["gh"]
-        and gc_op["gh"][gc_op["gh"].index("--project") + 1] == "Engineering"
-        and not any(op["gh"][:2] == ["project", "item-add"] for op in plan["ops"])
+        and "--project" not in gc_op["gh"]
+        and plan["ops"][gi + 1]["gh"][:2] == ["project", "item-add"]
         and not any("Milestone" in m for m in plan["manual"]),
     )
     check("plan: one step per card", len({op["step"] for op in plan["ops"]}) == 4)
@@ -341,11 +372,31 @@ def main():
     builtins_input = builtins.input
     prompts = []
     builtins.input = lambda prompt="": prompts.append(prompt) or "y"
+    FAIL_ONCE.update({"create-partial": True, "already": True})  # what #12016 did, and the Epic auto-add
     try:
+        code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
+        made = [n for n in GH if n > 21]
+        check(
+            "a create that fails half way: issue recorded as done, stop with a repair hint",
+            code != 0
+            and len(made) == 1
+            and "recorded as done" in str(code)
+            and "gh issue edit" in str(code)
+            and f"/issues/{made[0]}"
+            in (Path(os.environ["SYNC_STATE_DIR"]) / f"{plan['workboard'][:12]}.done").read_text(),
+        )
+        msg = str(code)  # the SystemExit text
+        hint = next(line.strip() for line in msg.splitlines() if line.strip().startswith("gh issue edit"))
+        fake_gh(hint.split()[1:])  # the owner runs the hint
+        check("repair hint sets the parent the create lost", GH[made[0]]["parent"]["number"] == 20)
         code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
     finally:
         builtins.input = builtins_input
-    check("sync-state asks once per step", len(prompts) == 4 and all("step" in p for p in prompts))
+    check(
+        "re-run: no second issue; item-add 'already exists' counts as done",
+        code == 0 and len([n for n in GH if n > 21]) == 3 and not FAIL_ONCE,
+    )
+    check("sync-state asks once per step", len(prompts) == 5 and all("step" in p for p in prompts))
     check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
     check(
         "GitHub: #20 is an epic, Long-running, body has the section",
