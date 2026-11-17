@@ -29,8 +29,10 @@ def load(name, file):
 
 b = load("board", "board")
 ss = load("sync_state", "sync-state")
-_conf = Path(tempfile.mkdtemp()) / "sync-state.conf"
-_conf.write_text("repo example-org/tracker\nproject 7 example-org Workboard\n")
+_conf = Path(tempfile.mkdtemp()) / "sync-state.toml"
+_conf.write_text(
+    'repos = ["example-org/tracker"]\n\n[project]\nnumber = 7\nowner = "example-org"\ntitle = "Workboard"\n'
+)
 os.environ["SYNC_STATE_CONF"] = str(_conf)
 ss.CONF = _conf
 ss.REPOS, ss.PROJECT = ss.read_conf()
@@ -698,9 +700,38 @@ def main():
     check("a stop ends with a ❌ line", code == 1 and o.getvalue().strip().splitlines()[-1].startswith("❌"))
     code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
     check("a clean dry run ends with a ✅ line", o.strip().splitlines()[-1].startswith("✅"))
-    os.environ["SYNC_STATE_CONF"] = str(tmp / "no-such.conf")
+    os.environ["SYNC_STATE_CONF"] = str(tmp / "no-such.toml")
     code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
-    check("no sync-state.conf: refused (the plan cannot name its own repos)", code != 0 and "needs `repo" in str(code))
+    check("no config: refused (the plan cannot name its own repos)", code != 0 and "no config" in str(code))
+    bad = tmp / "bad.toml"
+    for text, why in (
+        ('repos = "x"\n', "repos not a list"),
+        ('repos = ["a/b"]\n[project]\nnumber = "43"\nowner = "o"\ntitle = "t"\n', "number not an int"),
+        ("repos = [\n", "not TOML"),
+    ):
+        bad.write_text(text)
+        os.environ["SYNC_STATE_CONF"] = str(bad)
+        try:
+            ss.read_conf()
+            check(f"config refused: {why}", False)
+        except SystemExit:
+            check(f"config refused: {why}", True)
+    # the old line file, read once with a hint, when there is no .toml and no $SYNC_STATE_CONF
+    del os.environ["SYNC_STATE_CONF"]
+    old_conf, old_home = ss.CONF, os.environ.get("HOME")
+    ohome = tmp / "ohome"
+    (ohome / "atc").mkdir(parents=True)
+    (ohome / "atc" / "sync-state.conf").write_text("repo example-org/tracker\nproject 7 example-org Workboard\n")
+    ss.CONF, ss.OLD_CONF = ohome / "atc" / "sync-state.toml", ohome / "atc" / "sync-state.conf"
+    e = io.StringIO()
+    with redirect_stderr(e):
+        got = ss.read_conf()
+    check(
+        "old .conf read as a fallback, with a hint",
+        got == ({"example-org/tracker"}, ("7", "example-org", "Workboard")) and "as TOML" in e.getvalue(),
+    )
+    ss.CONF = old_conf
+    os.environ["HOME"] = old_home or ""
     os.environ["SYNC_STATE_CONF"] = str(_conf)
     ss.CONF = _conf
     bad_plan = tmp / "bad.json"
