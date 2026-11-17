@@ -30,6 +30,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   (a diff or the exact file content) and he commits it. The rest of `config/` (`atc`, `atc-box`, `pi-atc`,
   `pi-nav`) is writable by `atc` on the box (no read-only `config/` since 2026-11-13); change it only when
   asked, and `atc-box` through a PR from `benomatic42/atc-box` (root installs from it).
+- **Internal stays internal until the owner vets it** (AGENTS.md, "Privacy"). duckdb-internal, the workboard
+  and the task notes are one private level; anything from there reaches a public repo, PR, comment or the
+  web only after his OK. ATC checks hand-offs for it (PR bodies, docs, blog, replies on GitHub).
 - **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 - **Name PRs, issues and branches with context.** Never a bare `#151`: write
