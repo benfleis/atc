@@ -22,8 +22,9 @@
 The plan (board/outbox/plan.json, written on the box by `board plan`) is a list of plain `gh`
 commands, each with a reason. This script adds nothing clever: it checks each command against the
 allowlist below, substitutes the URLs of issues created earlier in the same plan, and runs it.
-Progress goes to ~/atc/sync-state/<plan's workboard sha>.done (outside the checkout), so a run
-that stops can be resumed without repeating a command.
+Progress goes to ${XDG_STATE_HOME:-~/.local/state}/sync-state/<plan's workboard sha>.done
+(outside the checkout; an existing ~/atc/sync-state/ directory is still used), so a run that
+stops can be resumed without repeating a command.
 
 Bodies are not in the plan: an op names a card by its git blob id, and the body is that card's
 `## tl;dr` section, read with `git -C REPO cat-file blob <id>` from REPO, a local copy of the task
@@ -297,7 +298,12 @@ def main() -> int:
             rest.append(a)
     path = Path(rest[0]) if rest else Path(repo) / "board" / "outbox" / "plan.json"
     plan = json.loads(path.read_text())
-    state_dir = Path(os.environ.get("SYNC_STATE_DIR", Path.home() / "atc" / "sync-state"))
+    # progress: ${XDG_STATE_HOME:-~/.local/state}/sync-state/ (the owner's norm for state); a
+    # ~/atc/sync-state/ directory from before 2026-11-17 is still used if it exists
+    old_dir = Path.home() / "atc" / "sync-state"
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    default = old_dir if old_dir.is_dir() else state_home / "sync-state"
+    state_dir = Path(os.environ.get("SYNC_STATE_DIR", default))
     state_dir.mkdir(parents=True, exist_ok=True)
     state_path = state_dir / f"{plan['workboard'][:12]}.done"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"done": [], "urls": {}}
