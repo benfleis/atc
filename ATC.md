@@ -174,6 +174,10 @@ To bring each one back, in a fresh pane (a new shell loads the current env):
 - pi quits with `/quit`, not `/exit`, and `herdr agent prompt` delivers it as a message to the
   model, not a command: use `herdr pane send-text <pane> /quit` and `send-keys <pane> enter`.
   Resume with `pi --session-id NAME` in the same pane, then `herdr agent rename` again.
+- Do not type into a pane the owner is using: `herdr agent prompt` lands in the pane's input, mixed with
+  his draft (2026-11-18, WORKBOARD). Before a prompt, check `herdr agent list`: if the target pane is
+  `focused`, do not prompt; put the message in the task notes (an append on the agent's entry) and prompt
+  later, or only for an urgent stop. An agent inbox extension that removes the typing is requested.
 - A stray key can interrupt an agent mid tool call. If a call shows as rejected, check what
   actually ran before you assume nothing did.
 
