@@ -950,6 +950,15 @@ def cmd_check(_):
     for e in entries:
         if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
             print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
+    # Box health: every agent's skills resolve (config/agents/bin/check-skills; silent when ok).
+    skills = Path(__file__).resolve().parents[2] / "agents" / "bin" / "check-skills"
+    if skills.exists():
+        p = subprocess.run([str(skills), "-q"], capture_output=True, text=True, check=False)
+        out = (p.stdout + p.stderr).splitlines()
+        for line in out:
+            report(line)
+        if p.returncode and not out:
+            report(f"check-skills: exit {p.returncode}")
     sys.exit(1 if bad else 0)
 
 
