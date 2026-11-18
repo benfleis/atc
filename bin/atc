@@ -28,6 +28,10 @@
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
   atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
+  atc tell NAME TITLE [--request] --as NAME
+                                     a note to an agent (To: NAME); body from stdin
+  atc inbox NAME [--wait] [--pending] [--json]
+                                     messages to NAME: To: NAME notes, @NAME: appends
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -468,7 +472,8 @@ def cmd_note(args):
     if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
         sys.exit(f"atc: {args.topic}/{date}: {title} exists")
     body = "" if sys.stdin.isatty() else wrap_text(sys.stdin.read().strip())
-    entry = f"## {date}: {title}\n\nStatus: {args.status}\n" + (f"\n{body}\n" if body else "")
+    fields = "".join(f"{k}: {v}\n" for k, v in getattr(args, "fields", []))
+    entry = f"## {date}: {title}\n\nStatus: {args.status}\n{fields}" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
     commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
 
@@ -1437,6 +1442,97 @@ def cmd_agents(args):
             room = BRIEF_WIDTH - len(right)
             line = line if len(line) <= room else line[: room - 1] + "…"
             print(f"{line:<{room}}{right}")
+# --- inbox: ATC -> agent messages in git (design: atc/workflow-design/agent-inbox.md) -------------
+
+APPEND_TO = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z @([A-Za-z][\w.-]*):\s*(.*)$")
+INBOX_DAYS = 14
+
+
+def cmd_tell(args):
+    """A note addressed to an agent: `To: NAME` under Status, in TOPIC (default: its claim's, else atc)."""
+    topic = args.topic
+    if not topic:
+        claims = [ref for ref, (a, _) in read_claims().items() if a.lower() == args.name.lower()]
+        m = REF.match(claims[0]) if claims else None
+        topic = m[1] if m else "atc"
+    args.topic, args.status = topic, "open"
+    args.fields = [("Kind", "request")] if args.request else []
+    args.fields.append(("To", args.name))
+    cmd_note(args)
+
+
+def inbox_messages(name, since, until):
+    """Messages to NAME in since..until: notes with To: NAME, appends starting @NAME:."""
+    me = name.lower()
+    out = []
+    for ev in events(since, until, after=now() - timedelta(days=INBOX_DAYS) if since is None else None):
+        if ev["kind"] not in ("note", "append") or ev["agent"].lower() == me:
+            continue
+        m = REF.match(ev["ref"])
+        if not m:
+            continue
+        diff = git("show", "--format=", "-U0", ev["sha"], "--", f"{m[1]}/TODO.md").stdout
+        added = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
+        msg = None
+        if ev["kind"] == "note":
+            to = next((x[4:] for x in added if x.startswith("To: ")), "")
+            if me in {t.strip().lower() for t in to.split(",")}:
+                body = added[added.index(f"To: {to}") + 1 :]
+                msg = "\n".join(body).strip()
+        else:
+            for x in added:
+                if (a := APPEND_TO.match(x)) and a[1].lower() == me:
+                    msg = a[2]
+        if msg is not None:
+            out.append(
+                {
+                    "sha": ev["sha"],
+                    "time": ev["time"],
+                    "from": ev["agent"],
+                    "kind": ev["kind"],
+                    "ref": ev["ref"],
+                    "text": msg,
+                }
+            )
+    return out
+
+
+def cmd_inbox(args):
+    require_repo()
+    name = args.name
+    if args.pending:
+        msgs = inbox_messages(name, None, head())
+        answered = {}
+        for ev in events(None, head(), after=now() - timedelta(days=INBOX_DAYS)):
+            if ev["agent"].lower() == name.lower():
+                answered[ev["ref"]] = ev["time"]
+        msgs = [m for m in msgs if answered.get(m["ref"], "") <= m["time"]]
+        show_inbox(msgs, args)
+        return
+    cur = cursor_path(args.cursor or f"inbox-{name}")
+    since = cur.read_text().strip() if cur.exists() else None
+    if since is None:
+        since = head()  # a new inbox starts now, not at the beginning of history
+        save_cursor(cur, since)
+    try:
+        while True:
+            top = head()
+            msgs = inbox_messages(name, since, top) if top != since else []
+            if top != since:
+                since = top
+                save_cursor(cur, since)
+            if msgs or not args.wait:
+                show_inbox(msgs, args)
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def show_inbox(msgs, args):
+    for m in msgs:
+        print(json.dumps(m) if args.json else f"{m['time']}  {m['from']} -> {args.name}  {m['ref']}\n    {m['text']}")
+    sys.stdout.flush()
 
 
 def main():
@@ -1493,6 +1589,17 @@ def main():
         "--name", help="'<date> - <domain> - <title>'; asked for at a terminal"
     )
     writer("unarchive", ("name", {}))
+    tl = writer("tell", ("name", {}), ("title", {}))
+    tl.add_argument("--topic", help="where the note goes (default: the topic of NAME's claim, else atc)")
+    tl.add_argument("--request", action="store_true", help="Kind: request (something to do)")
+    ib = sub.add_parser("inbox")
+    ib.add_argument("name")
+    ib.add_argument("--cursor", help="default inbox-NAME")
+    ib.add_argument("--wait", action="store_true", help="block until there is a message")
+    ib.add_argument(
+        "--pending", action="store_true", help="messages of the last 14 days with no later event by NAME on that entry"
+    )
+    ib.add_argument("--json", action="store_true")
     bp = sub.add_parser("branches")
     bp.add_argument("repos", nargs="*", metavar="REPO", help=f"short names under {SRC} (default: those with local/)")
     bp.add_argument("--json", action="store_true")
@@ -1531,6 +1638,10 @@ def main():
         cmd_archive(args)
     elif args.cmd == "unarchive":
         cmd_unarchive(args)
+    elif args.cmd == "tell":
+        cmd_tell(args)
+    elif args.cmd == "inbox":
+        cmd_inbox(args)
     elif args.cmd == "branches":
         cmd_branches(args)
     elif args.cmd == "spaces":

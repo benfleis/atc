@@ -484,6 +484,26 @@ def main():
 
         run("check")
 
+        # inbox: a To: note and an @NAME: append reach NAME, nothing else does; pending until NAME answers
+        assert run("inbox", "B2", "--json") == ""  # a new inbox starts now
+        run("tell", "B2", "Rebase first", "--request", "--topic", "ops", "--as", "ATC", stdin="On main, then push.\n")
+        assert (
+            f"## {today}: Rebase first\n\nStatus: open\nKind: request\nTo: B2\n\nOn main, then push.\n"
+            in (root / "ops/TODO.md").read_text()
+        )
+        run("append", f"ops/{today}: Rebase first", "@B2: and run the az suite", "--as", "ATC")
+        run("append", f"ops/{today}: Rebase first", "not for B2", "--as", "ATC")
+        run("tell", "C3", "Other agent", "--topic", "ops", "--as", "ATC", stdin="")
+        msgs = [json.loads(x) for x in run("inbox", "B2", "--json").splitlines()]
+        assert [(m["kind"], m["from"], m["text"]) for m in msgs] == [
+            ("note", "ATC", "On main, then push."),
+            ("append", "ATC", "and run the az suite"),
+        ], msgs
+        assert run("inbox", "B2", "--json") == "", "the cursor moved"
+        assert len(run("inbox", "B2", "--pending", "--json").splitlines()) == 2
+        run("append", f"ops/{today}: Rebase first", "@ATC: done", "--as", "B2")
+        assert run("inbox", "B2", "--pending", "--json") == "", "answered on the entry"
+
         # branches: open PRs vs local push branches and worktrees, from git and a (fake) gh
         src = Path(tmp) / "src"
         repo = src / "web"

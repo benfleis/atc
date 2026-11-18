@@ -65,6 +65,8 @@ Status: <status>
 - A `Kind: question` entry lists its options as `- [n] text` lines, one per option (`- [3]
   other…` for free text); the view answers by number. Options written inline in prose ("a, or b")
   cannot be picked.
+- `To: NAME[, NAME]` addresses an entry to agents (`atc tell`); an appended line that starts
+  `@NAME:` addresses that line. Agents get both through `atc inbox`; they answer on the entry.
 - A question that stops work names it in a `Blocks: <what>` field (e.g. `Blocks: merge
   delta#418-nested-interval-abort`); the view shows it (⛔), puts it first and jumps to it (`]b`).
 
@@ -162,6 +164,8 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc hide TOPIC` | hides TOPIC with no end. |
 | `atc unmute TOPIC [--why TEXT] [--as NAME]` | ends a mute or hide; with `--why`, the view shows "unmuted by NAME: TEXT" for a day. |
 | `atc attention [--json]` | the live pin, mute and hide records, with their ends. |
+| `atc tell NAME TITLE [--topic T] [--request] --as NAME` | a note addressed to agent NAME: `To: NAME` (and `Kind: request` with `--request`) under `Status:`, in topic T (default: the topic of NAME's claim, else `atc`); body from stdin, as for `note`. |
+| `atc inbox NAME [--cursor C] [--wait] [--pending] [--json]` | messages to NAME since its cursor (`inbox-NAME`; a new one starts at now): notes with `To: NAME` (the body is the message) and appended lines `- <stamp> @NAME: text`, by anyone but NAME; `--wait` blocks until there is one. `--pending`: those of the last 14 days with no later event by NAME on that entry (not answered). Read by the agent-side pi extension `atc-inbox` (pi-atc). |
 | `atc branches [REPO...] [--json]` | per repo under `$ATC_SRC` (default `/opt/workspace/src/d`, the ones with a `local/` dir): each open PR of ours (by us, from our fork, or with a local branch named like its head) with its slug (`<repo>#<n>-<words>`), head `owner:branch` and sha, the local push branch and its worktree (flagged if not at `local/<branch>[--pr<N>]`), `equal` / `ahead N` / `behind N` / `diverged N/M` vs GitHub (`?` if the GitHub head is not fetched), dirty files and commits behind the base (as of the last fetch); then worktree branches not tied to an open PR (`scratch` for `stack/*`, `tmp/*`). Read-only: one `gh pr list` per repo (`ATC_GH` overrides `gh`), no fetch. `--json`: one object per row. |
 | `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
 | `atc unarchive NAME --as NAME` | moves it back to its topic. |
