@@ -27,6 +27,7 @@
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
+  atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -1133,7 +1134,12 @@ def relation(repo, local, remote):
 def branch_rows(repo):
     """One row per open PR of ours (by us, or from our fork, or with a local head-named branch), then scratch."""
     name = repo.name
-    _, me = None, gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[0]
+    _, me = (
+        None,
+        gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[
+            0
+        ],
+    )
     up_owner, up_repo = gh_owner_repo(
         git_in(repo, "remote", "get-url", "upstream") or git_in(repo, "remote", "get-url", "origin")
     )
@@ -1236,6 +1242,194 @@ def cmd_branches(args):
                 print(f"      {r['kind']:<8} {r['branch']} @ {r['local_sha']} in {r['worktree']}"[:100])
 
 
+# ---------------------------------------------------------------- agents (the session list)
+
+AGENT_GROUPS = ("needs_you", "ready", "working", "idle", "done")
+AGENT_LABELS = {
+    "needs_you": "Needs you",
+    "ready": "Ready for review",
+    "working": "Working",
+    "idle": "Idle",
+    "done": "Done",
+}
+AGENT_WINDOW_DAYS = 30
+STATUS_DIR = STATE_DIR / "status"
+WORKBOARD_BRANCH = "workboard"
+PLAN_PATH = "board/outbox/plan.json"
+
+
+def herdr_agents():
+    """herdr's agents (name, state, pane); [] when herdr is not there. ATC_HERDR overrides `herdr`."""
+    try:
+        p = subprocess.run(
+            [os.environ.get("ATC_HERDR", "herdr"), "agent", "list"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if p.returncode:
+        return []
+    try:
+        return json.loads(p.stdout).get("result", {}).get("agents", [])
+    except ValueError:
+        return []
+
+
+def agent_status(key):
+    """An agent's own status line (`atc status`), or None."""
+    f = STATUS_DIR / f"{key}.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def question_authors(entries, evs):
+    """Open Kind: question entries by the agent whose `note` filed them (case-folded name -> entries)."""
+    by_ref = {}
+    for ev in evs:
+        if ev["kind"] == "note" and ev["ref"] not in by_ref:
+            by_ref[ev["ref"]] = ev["agent"]
+    out = {}
+    for e in entries:
+        if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and e.ref in by_ref:
+            out.setdefault(by_ref[e.ref].lower(), []).append(e)
+    return out
+
+
+def plan_author():
+    """(agent, sha) of the last commit that wrote the board plan on branch workboard, if one is there."""
+    if git("cat-file", "-e", f"{WORKBOARD_BRANCH}:{PLAN_PATH}", check=False).returncode:
+        return None
+    out = git(
+        "log", "-1", "--format=%h%x1f%(trailers:key=Agent,valueonly)", WORKBOARD_BRANCH, "--", PLAN_PATH, check=False
+    ).stdout.strip()
+    if not out:
+        return None
+    sha, _, agent = out.partition("\x1f")
+    return (agent.strip() or HUMAN), sha
+
+
+def agent_rows(include_all=False):
+    """One row per agent, in the shape the agents view reads (atc/2026-11-18: request: WORKBOARD:
+    atc agents --json shape ...): join key the `--as` name, herdr names matched case-insensitively."""
+    t = now()
+    entries, _ = load()
+    evs = events(None, head(), after=t - timedelta(days=AGENT_WINDOW_DAYS))
+    held = read_claims()
+    last, names = {}, {}
+    for ev in evs:
+        if ev["agent"] == HUMAN:
+            continue
+        k = ev["agent"].lower()
+        last[k] = ev
+        names[k] = ev["agent"]
+    claims = {}
+    for ref, (agent, ts) in held.items():
+        claims.setdefault(agent.lower(), []).append((ts, ref))
+        names.setdefault(agent.lower(), agent)
+    herdr = {a["name"].lower(): a for a in herdr_agents() if a.get("name")}
+    for k, a in herdr.items():
+        names.setdefault(k, a["name"].upper())
+    questions = question_authors(entries, evs)
+    plan = plan_author()
+    rows = []
+    for k in sorted(names):
+        h = herdr.get(k)
+        hs = (h or {}).get("agent_status")
+        qs = questions.get(k, [])
+        st = agent_status(names[k]) or agent_status(k)
+        has_plan = bool(plan and plan[0].lower() == k)
+        cl = [ref for _, ref in sorted(claims.get(k, []), reverse=True)]
+        if qs or hs == "blocked":
+            group = "needs_you"
+        elif has_plan:
+            group = "ready"
+        elif hs == "working":
+            group = "working"
+        elif hs == "idle" or (h is None and cl):
+            group = "idle"
+        else:
+            group = "done"
+        ev = last.get(k)
+        if st and st.get("text"):
+            text, src = st["text"], "status"
+        elif qs:
+            text, src = qs[-1].title, "question"
+        elif ev:
+            text, src = f"{ev['kind']} {ev['ref']}", "event"
+        else:
+            text, src = "", None
+        times = [x for x in (ev and ev["time"], st and st.get("at")) if x]
+        latest = max(times) if times else None
+        age = (t - parse_ts(latest)).total_seconds() if latest else None
+        recent = age is not None and age < 86400
+        # default: everything but idle and done agents with nothing in the last day (and no pane)
+        if not include_all and group in ("idle", "done") and not recent and not (group == "done" and h):
+            continue
+        right = f"{len(qs)} q" if qs else "plan" if has_plan else ""
+        sess = (h or {}).get("agent_session") or {}
+        rows.append(
+            {
+                "name": names[k],
+                "herdr": h["name"] if h else None,
+                "pane": (h or {}).get("pane_id"),
+                "tab": (h or {}).get("tab_id"),
+                "workspace": (h or {}).get("workspace_id"),
+                "state": hs,
+                "group": group,
+                "text": text,
+                "text_from": src,
+                "claims": cl,
+                "questions": [e.ref for e in qs],
+                "right": right,
+                "last": latest,
+                "session": sess.get("value"),
+                "cwd": (h or {}).get("cwd"),
+            }
+        )
+    rows.sort(key=lambda r: (AGENT_GROUPS.index(r["group"]), -(parse_ts(r["last"]).timestamp() if r["last"] else 0)))
+    return rows
+
+
+def short_age(s):
+    if s is None:
+        return ""
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{s // n}{unit}"
+    return f"{s}s"
+
+
+def cmd_agents(args):
+    require_repo()
+    rows = agent_rows(args.all)
+    if args.json:
+        for r in rows:
+            print(json.dumps(r))
+        return
+    t = now()
+    counts = {g: sum(1 for r in rows if r["group"] == g) for g in AGENT_GROUPS}
+    print(" · ".join(f"{counts[g]} {AGENT_LABELS[g].lower()}" for g in AGENT_GROUPS if counts[g]) or "no agents")
+    glyph = {"needs_you": "?", "ready": "↑", "working": "⋯", "idle": "·", "done": "✓"}
+    for g in AGENT_GROUPS:
+        group = [r for r in rows if r["group"] == g]
+        if not group:
+            continue
+        print(f"\n{AGENT_LABELS[g]}")
+        for r in group:
+            age = short_age(int((t - parse_ts(r["last"])).total_seconds())) if r["last"] else ""
+            name = r["herdr"] or r["name"].lower()
+            line = f"{glyph[g]} {name:<16} {r['text']}"
+            right = f"  {r['right']:>5} {age:>4}"
+            room = BRIEF_WIDTH - len(right)
+            line = line if len(line) <= room else line[: room - 1] + "…"
+            print(f"{line:<{room}}{right}")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="atc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1293,6 +1487,9 @@ def main():
     bp = sub.add_parser("branches")
     bp.add_argument("repos", nargs="*", metavar="REPO", help=f"short names under {SRC} (default: those with local/)")
     bp.add_argument("--json", action="store_true")
+    ag = sub.add_parser("agents")
+    ag.add_argument("--json", action="store_true", help="one JSON object per agent")
+    ag.add_argument("--all", action="store_true", help="also done agents and idle ones with no event today")
     sp = sub.add_parser("spaces")
     sp.add_argument("action", choices=["sync"])
     sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
@@ -1329,6 +1526,8 @@ def main():
         cmd_branches(args)
     elif args.cmd == "spaces":
         cmd_spaces(args)
+    elif args.cmd == "agents":
+        cmd_agents(args)
     else:
         cmd_attention(args)
 
