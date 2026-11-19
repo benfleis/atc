@@ -341,7 +341,9 @@ def main() -> int:
     for n in plan.get("notes", []):
         print(f"note: {n}")
     if problems:
-        wanted = sorted({a for op in plan["ops"] for i, a in enumerate(op["gh"][:-1]) if op["gh"][i] == "-R"} - REPOS)
+        wanted = sorted(
+            {op["gh"][i + 1] for op in plan["ops"] for i in range(len(op["gh"]) - 1) if op["gh"][i] == "-R"} - REPOS
+        )
         if wanted:  # a hint only: the allowlist stays the owner's hand-kept file
             print(f"\nThe plan posts to {', '.join(wanted)}, which your {CONF_SHOWN} does not allow. If you mean it,")
             print(f"make its repos line:  repos = {json.dumps(sorted(REPOS | set(wanted)))}")
