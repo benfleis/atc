@@ -653,6 +653,11 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
         if board_ref[:1] == ["held"]:
             why = card["head"]["Board"].split(None, 2)[2:]
             notes.append(f"{name}: held{' ' + why[0] if why else ''}; not created")
+        elif board_ref[:1] == ["new"] and not card["sections"].get("tl;dr", "").strip():
+            notes.append(
+                f"{name}: held: no ## tl;dr (the issue body comes from it; put the text under ## tl;dr, "
+                "subsections as ###, or a long text under ## Body)"
+            )
         elif board_ref[:1] == ["new"]:
             local[name] = (path, card)
     order, state = [], {}

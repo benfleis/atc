@@ -388,6 +388,21 @@ def main() -> int:
             if "body" in op:
                 bodies[i] = body_for(op, repo, now)
                 print("     --- body ---\n     " + bodies[i].replace("\n", "\n     ") + "\n     ------------")
+        # a create whose issue already exists (a plan made again before the box pulled it in):
+        # record that issue instead of making a second one
+        for i in idx:
+            op = plan["ops"][i]
+            if op.get("capture") and "body" in op and op["capture"] not in state["urls"]:
+                url = find_created(op, GhFailed(0, "", ""))
+                if url:
+                    state["urls"][op["capture"]] = url
+                    state["done"].append(i)
+                    state_path.write_text(json.dumps(state, indent=1) + "\n")
+                    print(f"  {i + 1}. already exists: {url} (its card marker); recorded, not created again")
+        idx = [i for i in idx if i not in state["done"]]
+        if not idx:
+            print(f"  ✅ step {k}/{len(steps)} done")
+            continue
         if ask:
             answer = input("  run this step? [y/n/a] ").strip().lower()
             if answer == "a":

@@ -446,6 +446,21 @@ def main():
         "sync-state rerun: nothing repeated",
         code == 0 and len([c for c in GH_CALLS if c[:2] == ["issue", "create"]]) == 4,
     )
+    # a plan made again (new identity) before the box pulled: the create finds its issue by the marker
+    redo = tmp / "laptop" / "redo.json"
+    rp = json.loads(laptop_plan.read_text())
+    rp["workboard"] = "f" * 40
+    redo.write_text(json.dumps(rp))
+    builtins.input = lambda prompt="": "a"
+    try:
+        n_before = len(GH)
+        code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(redo)])
+    finally:
+        builtins.input = builtins_input
+    check(
+        "a re-made plan does not create the issues again (found by marker)",
+        len(GH) == n_before and "already exists" in o,
+    )
 
     # the closed one is not assigned-open any more; give the open one an assignee so it is in scope
     # through #20's sub-issues either way (follow from the epic)
