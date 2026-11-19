@@ -137,8 +137,11 @@ thread's agents and events in one place; the task notes and the ATC view stay as
   filed elsewhere). Say why and which tabs would move; create it on the owner's yes.
 - Move tabs between spaces only on the owner's word (`herdr pane move <pane> --workspace <id>
   --new-tab`, then rename the tab); agents keep their names, so prompts still reach them.
-- Standing space: `triage`, one tab per repo (`triage-az`, `triage-delta`, `triage-uc`; one triage agent
-  each: incoming issues and contributed PRs, and the discussion of their reviews). Owner 2026-11-19.
+- Standing space: `check` (owner 2026-11-19), for everything of the check-in / check-out: the
+  check-in/check-out agent (tab `check`), one triage tab per repo (`triage-az`, `triage-delta`,
+  `triage-uc`; incoming issues and contributed PRs, and the discussion of their reviews), and whatever else
+  the check-in spawns. New spawns of that kind go there; existing tabs are not rearranged. (Today's tabs:
+  the triage agents sit in space `triage`, the check-in agent in ATC.)
 
 ## Replay into a tab
 
