@@ -734,6 +734,27 @@ def main():
     os.environ["HOME"] = old_home or ""
     os.environ["SYNC_STATE_CONF"] = str(_conf)
     ss.CONF = _conf
+    other = tmp / "other-repo.json"
+    other.write_text(
+        json.dumps(
+            {
+                "workboard": "abc",
+                "ops": [
+                    {
+                        "why": "x",
+                        "gh": ["issue", "close", "5", "-R", "example-org/public-repo", "--reason", "completed"],
+                    }
+                ],
+            }
+        )
+    )
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(other)])
+    check(
+        "a repo off the allowlist: refused, with the exact repos line to add",
+        code == 1
+        and 'repos = ["example-org/public-repo", "example-org/tracker"]' in o
+        and o.strip().splitlines()[-1].startswith("❌"),
+    )
     bad_plan = tmp / "bad.json"
     bad_plan.write_text(json.dumps({"workboard": "abc", "ops": [{"why": "x", "gh": ["api", "user"]}]}))
     code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(bad_plan)])
