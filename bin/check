@@ -1,11 +1,13 @@
 #!/bin/sh
 # Run before every fast-forward of main: ruff (lint and format) and every test in tests/.
-# ruff comes from $PATH, else from uvx. The pre-commit hooks (README.md, "Development") also run
+# The pre-commit hooks (README.md, "Development") also run
 # gitleaks and the file checks; this script is the part that needs no hook install.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 fail=0
-if command -v ruff >/dev/null 2>&1; then ruff=ruff; else ruff="uvx ruff"; fi
+# The ruff the pre-commit hook pins (rules differ between versions), from uvx.
+rev=$(sed -n '/ruff-pre-commit/{n;s/.*rev: v//p;}' .pre-commit-config.yaml)
+ruff="uvx ruff@${rev:-latest}"
 
 echo "== ruff"
 if $ruff check -q . && $ruff format -q --check .; then echo "ok"; else fail=1; fi
