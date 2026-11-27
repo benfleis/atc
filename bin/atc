@@ -1323,7 +1323,7 @@ TITLE_PREFIX = re.compile(
 # A slug starts with a letter (`delta#420-423` is a range). `uc#150--Foo` (an odd slug) is left
 # alone rather than called bare.
 REF_IN_TEXT = re.compile(r"(?<![\w/.#-])([A-Za-z][\w.-]*?)#(\d+)(?:(--?)([a-z][a-z0-9]*(?:-[a-z0-9]+)*))?(?![\w#]|-\w)")
-CODE_SPAN = re.compile(r"(`+).*?\1")
+TICKS = re.compile(r"`+")
 URL = re.compile(r"<?https?://[^\s>)]*>?")
 LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
 GH_REF = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+)(?:#|/(?:issues|pull)/)(\d+)\b")
@@ -1507,18 +1507,40 @@ def gh_many(pairs):
 
 
 def masked_lines(text):
-    """The lines of text with code, `>` quotes, URLs and link targets blanked (same columns)."""
-    out, fence = [], False
-    for line in text.splitlines():
+    """The lines of text with code, `>` quotes, URLs and link targets blanked (same columns). A
+    code span may run over a line break within its paragraph, as in Markdown."""
+    out, fence, tick = [], False, None
+    for line in text.split("\n"):
         if FENCE.match(line):
-            fence = not fence
+            fence, tick = not fence, None
             out.append("")
             continue
         if fence or line.lstrip().startswith(">"):
             out.append("")
             continue
-        chars = list(line)
-        for pat in (CODE_SPAN, URL, LINK_TARGET):
+        if not line.strip():
+            tick = None
+        chars, pos = list(line), 0
+
+        def blank(i, j, chars=chars):
+            chars[i:j] = " " * (j - i)
+
+        if tick:  # a span from an earlier line
+            end = line.find(tick)
+            if end < 0:
+                out.append("")
+                continue
+            blank(0, end + len(tick))
+            pos, tick = end + len(tick), None
+        while m := TICKS.search(line, pos):
+            end = line.find(m[0], m.end())
+            if end < 0:
+                blank(m.start(), len(line))
+                tick = m[0]
+                break
+            blank(m.start(), end + len(m[0]))
+            pos = end + len(m[0])
+        for pat in (URL, LINK_TARGET):
             for m in pat.finditer(line):
                 chars[m.start() : m.end()] = " " * (m.end() - m.start())
         out.append("".join(chars))
@@ -1651,9 +1673,13 @@ def save_registry(reg, args, msg):
         commit(paths, msg, agent)
 
 
-# Lines whose text is, or must match, an entry title: headings, fields (`Parent:`, `Status:
+# Lines whose text is, or must match, a title: entry headings, fields (`Parent:`, `Status:
 # blocked-by ...`) and priority items (`- <date> <title>`, not an appended `- <date> <HH:MM>Z`).
-NAMES_AN_ENTRY = re.compile(r"^(?:## |[A-Z][a-z]+: |- (?:\d{4}-\d{2}(?:-\d{2})?|undated) (?!\d\d:\d\dZ))")
+# On a board card, `# ` is the issue's title (GitHub renders no Markdown there) and
+# `- [ ] github:owner/repo#N ...` lines are made by the board from other issues' titles.
+NAMES_AN_ENTRY = re.compile(
+    r"^(?:#{1,2} |[A-Z][a-z]+: |- (?:\d{4}-\d{2}(?:-\d{2})?|undated) (?!\d\d:\d\dZ)|\s*- \[[ xX]\] github:)"
+)
 
 
 def fix_text(text, reg, link=False, only=None):

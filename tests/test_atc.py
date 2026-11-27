@@ -665,6 +665,10 @@ def main():
         text += "- 2026-10-12 10:00Z web#3\n"
         out = run("slug", "--fix", "-", stdin=text)
         assert out == text.replace("10:00Z web#3", "10:00Z web#3--login-proxy"), out
+        # a code span over a line break, a card's `# ` title and its board-made sub-issue lines stay
+        text = "# Card about web#3\n- [ ] github:acme/web#9 (task) web#3 child\n\nsee `ops/x: web#3\nfoo` and web#3\n"
+        out = run("slug", "--fix", "-", stdin=text)
+        assert out == text.replace("and web#3", "and web#3--login-proxy"), out
         text = "[web#3](https://github.com/acme/web/issues/3) and web#3--login-proxy\n"
         out = run("slug", "--fix", "--link", "-", stdin=text)
         link = "[web#3--login-proxy](https://github.com/acme/web/issues/3)"
