@@ -27,13 +27,21 @@
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
+  atc slug REF... [--link] [--json]  the one slug of <repo>#<n> (atc/slugs.tsv); a new one from the
+                                     GitHub title, recorded (needs --as)
+  atc slug --fix [--open] [--link] PATH...|-
+                                     rewrite bare refs in files (in place, uncommitted) or stdin
+  atc slug --backfill [--dry-run] --as NAME
+                                     give every number the notes name a slug
   atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
   atc tell NAME TITLE [--request] --as NAME
                                      a note to an agent (To: NAME); body from stdin
   atc inbox NAME [--wait] [--pending] [--json]
                                      messages to NAME: To: NAME notes, @NAME: appends
 
-Every command that writes the task notes also commits what it wrote; pin, mute and hide write
+note, append, tell and commit refuse text that adds a bare `<repo>#<n>` ref (a repo named in
+atc/slugs.tsv) and print the slugged ref; --allow-bare overrides. Every command that writes the
+task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
 the entry heading; a unique prefix of the title is enough. `tasks` is the tool's old name and
 still runs it.
@@ -472,6 +480,7 @@ def cmd_note(args):
     if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
         sys.exit(f"atc: {args.topic}/{date}: {title} exists")
     body = "" if sys.stdin.isatty() else wrap_text(sys.stdin.read().strip())
+    refuse_bare(f"{title}\n{body}", "note", args)
     fields = "".join(f"{k}: {v}\n" for k, v in getattr(args, "fields", []))
     entry = f"## {date}: {title}\n\nStatus: {args.status}\n{fields}" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
@@ -485,6 +494,7 @@ def cmd_append(args):
     text = " ".join(args.text).strip() if args.text else ("" if sys.stdin.isatty() else sys.stdin.read().strip())
     if not text:
         sys.exit("atc: give the text as arguments or on stdin")
+    refuse_bare(text, "append", args)
     entries, _ = load()
     e = must_resolve(args.ref, entries)
     if e.archived:
@@ -535,6 +545,14 @@ def cmd_create(args):
 def cmd_commit(args):
     agent = agent_name(args)
     require_repo()
+    if not args.allow_bare:
+        _, probs = changed_problems([repo_path(p) for p in args.paths])
+        if probs:
+            sys.exit(
+                "atc: refs must be `<repo>#<n>-<slug>` (AGENTS.md); in the added lines:\n"
+                + "\n".join(probs)
+                + "\nFix them (`atc slug --fix PATH` rewrites a file), or pass --allow-bare."
+            )
     commit(args.paths, args.m, agent)
 
 
@@ -955,6 +973,10 @@ def cmd_check(_):
     for e in entries:
         if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
             print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
+    # Refs in lines not committed yet (old text predates the rule): reported, not counted.
+    if (ROOT / ".git").exists():
+        for line in changed_problems()[1]:
+            print(f"style: {line}")
     # Box health: every agent's skills resolve (config/agents/bin/check-skills; silent when ok).
     skills = Path(__file__).resolve().parents[2] / "agents" / "bin" / "check-skills"
     if skills.exists():
@@ -1118,8 +1140,10 @@ def gh_owner_repo(url):
 
 
 def slug(repo, n, title):
-    words = re.findall(r"[a-z0-9]+", title.lower())[:5]
-    return f"{repo}#{n}-{'-'.join(words)}"
+    """The registry's slug (atc/slugs.tsv) when it has one, else one from the title (not recorded)."""
+    reg = Registry()
+    short = reg.short(repo) or repo
+    return reg.ref(f"{short}#{n}") or f"{short}#{n}-{make_slug(title)}"
 
 
 def worktrees(repo):
@@ -1254,6 +1278,431 @@ def cmd_branches(args):
             print("  not tied to an open PR:")
             for r in other:
                 print(f"      {r['kind']:<8} {r['branch']} @ {r['local_sha']} in {r['worktree']}"[:100])
+
+
+# --- slugs: `<repo>#<n>-<slug>` refs (AGENTS.md "Referring to PRs, issues and branches") ---------
+#
+# The registry atc/slugs.tsv holds two kinds of rows, tab-separated:
+#   <short>  <owner>/<repo>        a repo's short name (uc, az, delta, ...)
+#   <short>#<n>  <slug>            the one slug of that issue or PR
+# The lint knows only the repos named there: no list of words to skip, and a new repo is known
+# once a row names it. It checks only text being added (old notes predate the rule).
+
+SLUGS = ROOT / "atc" / "slugs.tsv"
+SLUG_WORDS = 4
+STOP_WORDS = {"a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "is", "be", "by", "at", "as"}
+# A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then the
+# slug words if any. `uc#150-Foo` (an odd slug) is left alone rather than called bare.
+REF_IN_TEXT = re.compile(r"(?<![\w/.#-])([A-Za-z][\w.-]*?)#(\d+)((?:-[a-z0-9]+)*)(?![\w#]|-\w)")
+CODE_SPAN = re.compile(r"(`+).*?\1")
+URL = re.compile(r"<?https?://[^\s>)]*>?")
+LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
+GH_REF = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+)(?:#|/(?:issues|pull)/)(\d+)\b")
+SHORT_REF = re.compile(r"^([A-Za-z][\w.-]*?)#(\d+)((?:-[a-z0-9]+)*)$")
+
+
+class Registry:
+    def __init__(self, path=None):
+        self.path = path or SLUGS
+        self.repos, self.slugs, self.dirty = {}, {}, False
+        if self.path.exists():
+            for line in self.path.read_text().splitlines():
+                if not line.strip() or line.startswith("#"):
+                    continue
+                k, _, v = line.partition("\t")
+                (self.slugs if "#" in k else self.repos)[k.strip()] = v.strip()
+        self.index()
+
+    def index(self):
+        """Other names of a repo: its GitHub name (`duckdb-delta`) and `owner/repo`."""
+        self.alias = {}
+        for short, full in self.repos.items():
+            self.alias[full.lower()] = short
+            self.alias.setdefault(full.split("/")[-1].lower(), short)
+        for short in self.repos:
+            self.alias[short.lower()] = short
+
+    def short(self, name):
+        return self.alias.get(name.lower())
+
+    def ref(self, key):
+        """`uc#150` -> `uc#150-ccv2-default-schema`, or None."""
+        s = self.slugs.get(key)
+        return f"{key}-{s}" if s else None
+
+    def url(self, key):
+        short, n = key.split("#")
+        return f"https://github.com/{self.repos[short]}/issues/{n}"
+
+    def link(self, key):
+        return f"[{self.ref(key)}]({self.url(key)})"
+
+    def add_repo(self, full):
+        """The short name of owner/repo; a repo not named yet gets its GitHub name."""
+        short = self.short(full)
+        if short:
+            return short
+        short = full.split("/")[-1]
+        if short in self.repos:
+            sys.exit(f"atc: {short} names {self.repos[short]} already; add a row for {full} to {SLUGS}")
+        self.repos[short] = full
+        self.alias[full.lower()] = self.alias[short.lower()] = short
+        self.dirty = True
+        return short
+
+    def set(self, key, slug):
+        if self.slugs.get(key) != slug:
+            self.slugs[key], self.dirty = slug, True
+
+    def save(self):
+        head = (
+            "# atc slug registry: `<short>\\t<owner>/<repo>` and `<short>#<n>\\t<slug>`, one slug per number.\n"
+            "# Written by `atc slug`; hand edits are fine (a renamed slug changes no old text).\n"
+        )
+        num = lambda k: (k.split("#")[0], int(k.split("#")[1]))
+        rows = [f"{k}\t{v}" for k, v in sorted(self.repos.items())]
+        rows += [f"{k}\t{v}" for k, v in sorted(self.slugs.items(), key=lambda kv: num(kv[0]))]
+        self.path.parent.mkdir(exist_ok=True)
+        tmp = self.path.with_name(f".{self.path.name}.atc-{os.getpid()}")
+        tmp.write_text(head + "\n".join(rows) + "\n")
+        os.replace(tmp, self.path)
+        self.dirty = False
+
+
+def make_slug(title):
+    words = [w for w in re.findall(r"[a-z0-9]+", title.lower()) if w not in STOP_WORDS]
+    return "-".join(words[:SLUG_WORDS]) or "untitled"
+
+
+def gh_issue(full, n):
+    """(title, state) of owner/repo#n, issue or PR; None if GitHub does not answer. ATC_GH overrides gh."""
+    gh = os.environ.get("ATC_GH", "gh")
+    try:
+        p = subprocess.run(
+            [gh, "api", f"repos/{full}/issues/{n}"], capture_output=True, text=True, check=False, timeout=60
+        )
+        d = json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        d = None
+    return (d.get("title") or "", d.get("state") or "") if isinstance(d, dict) and "title" in d else None
+
+
+def gh_many(pairs):
+    """{(full, n): (title, state) or None}, eight at a time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pairs = sorted(set(pairs))
+    with ThreadPoolExecutor(8) as ex:
+        return dict(zip(pairs, ex.map(lambda p: gh_issue(*p), pairs)))
+
+
+def masked_lines(text):
+    """The lines of text with code, `>` quotes, URLs and link targets blanked (same columns)."""
+    out, fence = [], False
+    for line in text.splitlines():
+        if FENCE.match(line):
+            fence = not fence
+            out.append("")
+            continue
+        if fence or line.lstrip().startswith(">"):
+            out.append("")
+            continue
+        chars = list(line)
+        for pat in (CODE_SPAN, URL, LINK_TARGET):
+            for m in pat.finditer(line):
+                chars[m.start() : m.end()] = " " * (m.end() - m.start())
+        out.append("".join(chars))
+    return out
+
+
+def ref_problems(text, reg, lines=None):
+    """[(line, col, end, found, key, kind)] for refs to a known repo that are bare, use a long repo
+    name, or carry another slug than the registry's. `lines`: only these line numbers (1-based)."""
+    out = []
+    for i, line in enumerate(masked_lines(text), 1):
+        if lines is not None and i not in lines:
+            continue
+        for m in REF_IN_TEXT.finditer(line):
+            short = reg.short(m[1])
+            if not short:
+                continue
+            key, have = f"{short}#{int(m[2])}", m[3][1:]
+            if not have:
+                kind = "bare"
+            elif m[1] != short:
+                kind = "long name"
+            elif key in reg.slugs and reg.slugs[key] != have:
+                kind = "other slug"
+            else:
+                continue
+            out.append((i, m.start(), m.end(), m[0], key, kind))
+    return out
+
+
+def problem_lines(probs, reg, where):
+    for n, _a, _b, found, key, kind in probs:
+        want = reg.ref(key)
+        hint = want if want else f"no slug yet: atc slug {key} --as <you>"
+        yield f"{where}:{n}: {kind} ref {found} -> {hint}"
+
+
+def refuse_bare(text, where, args):
+    """Exit before a write when text adds a bare or off-registry ref, unless --allow-bare."""
+    if getattr(args, "allow_bare", False):
+        return
+    reg = Registry()
+    probs = ref_problems(text, reg)
+    if not probs:
+        return
+    msg = "\n".join(problem_lines(probs, reg, where))
+    sys.exit(
+        f"atc: refs must be `<repo>#<n>-<slug>` (AGENTS.md):\n{msg}\n"
+        "Fix the text (`atc slug --fix -` rewrites it), or pass --allow-bare."
+    )
+
+
+def added_lines(paths=None, cached=False):
+    """{path relative to ROOT: {line numbers added vs HEAD}} for the .md files under paths; an
+    untracked file counts as all added. None for a path means every line."""
+    spec = ["--", *(paths or ["."])]
+    out = {}
+    diff = git("--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-U0", "HEAD", *spec, check=False).stdout
+    cur = None
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            if cur and cur.endswith(".md"):
+                out.setdefault(cur, set())
+            else:
+                cur = None
+        elif cur and (m := re.match(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)):
+            start, count = int(m[1]), int(m[2] if m[2] is not None else 1)
+            out[cur].update(range(start, start + count))
+    others = git("--literal-pathspecs", "ls-files", "--others", "--exclude-standard", *spec, check=False).stdout
+    for p in others.splitlines():
+        if p.endswith(".md"):
+            out[p] = None
+    return out
+
+
+def changed_problems(paths=None):
+    reg = Registry()
+    if not reg.repos:
+        return reg, []
+    res = []
+    for rel, nums in sorted(added_lines(paths).items()):
+        try:
+            text = (ROOT / rel).read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        res += list(problem_lines(ref_problems(text, reg, nums), reg, rel))
+    return reg, res
+
+
+def parse_ref(s, reg):
+    """(short, n) for `uc#150`, `uc#150-any-slug`, `owner/repo#150` or a GitHub issue/PR URL."""
+    s = s.strip()
+    if m := GH_REF.match(s):
+        return reg.add_repo(f"{m[1]}/{m[2]}"), int(m[3])
+    if m := SHORT_REF.match(s):
+        short = reg.short(m[1])
+        if not short:
+            sys.exit(f"atc: no repo named {m[1]!r} in {SLUGS}; give owner/repo#{m[2]}")
+        return short, int(m[2])
+    sys.exit(f"atc: not a ref: {s!r}; give <repo>#<n>, owner/repo#<n> or a GitHub URL")
+
+
+def derive(reg, keys):
+    """Give every key with no slug one from its GitHub title; report the ones GitHub did not answer."""
+    missing = [k for k in keys if k not in reg.slugs]
+    got = gh_many((reg.repos[k.split("#")[0]], int(k.split("#")[1])) for k in missing)
+    failed = []
+    for k in missing:
+        short, n = k.split("#")
+        info = got.get((reg.repos[short], int(n)))
+        if info:
+            reg.set(k, make_slug(info[0]))
+        else:
+            failed.append(k)
+    return failed
+
+
+def save_registry(reg, args, msg):
+    if not reg.dirty:
+        return
+    agent = agent_name(args)
+    require_repo()
+    reg.save()
+    # The commit line goes to stderr: stdout is the slug, for `$(atc slug ...)`.
+    from contextlib import redirect_stdout
+
+    with redirect_stdout(sys.stderr):
+        commit([SLUGS], msg, agent)
+
+
+def fix_text(text, reg, link=False, only=None):
+    """text with bare or long-name refs rewritten to the registry's slug (or link); with link, also
+    slugged refs outside a link. Refs in code, quotes and URLs stay. only: keys to touch."""
+    lines = text.split("\n")
+    masked = masked_lines(text)
+    for i, line in enumerate(masked):
+        edits = []
+        for m in REF_IN_TEXT.finditer(line):
+            short = reg.short(m[1])
+            key = f"{short}#{int(m[2])}" if short else None
+            if not key or key not in reg.slugs or (only is not None and key not in only):
+                continue
+            plain = m[1] == short and m[3][1:] == reg.slugs[key]
+            raw = lines[i]  # the masked line has the link target blanked
+            in_link = raw[: m.start()].endswith("[") and raw[m.end() :].startswith("](")
+            if plain and (not link or in_link):
+                continue
+            new = reg.link(key) if link and not in_link else reg.ref(key)
+            edits.append((m.start(), m.end(), new))
+        for a, b, new in reversed(edits):
+            lines[i] = lines[i][:a] + new + lines[i][b:]
+    return "\n".join(lines)
+
+
+def harvest(texts, reg):
+    """The slugs the notes use: key -> the most used, the later file winning a tie."""
+    from collections import Counter
+
+    seen, last = Counter(), {}
+    for order, text in enumerate(texts):
+        for m in REF_IN_TEXT.finditer(text):
+            short = reg.short(m[1])
+            if short and m[3]:
+                k = (f"{short}#{int(m[2])}", m[3][1:])
+                seen[k] += 1
+                last[k] = order
+    best = {}
+    for (key, s), c in seen.items():
+        if key not in best or (c, last[(key, s)]) > best[key][1]:
+            best[key] = (s, (c, last[(key, s)]))
+    return {k: v[0] for k, v in best.items()}
+
+
+def note_files():
+    """Every .md file under ROOT, oldest change first."""
+    files = []
+    for p in ROOT.rglob("*.md"):
+        try:
+            if ".git" not in p.parts and p.is_file():
+                files.append((p.stat().st_mtime, p))
+        except OSError:
+            pass
+    return [p for _, p in sorted(files)]
+
+
+def read_texts(paths):
+    out = []
+    for p in paths:
+        try:
+            out.append(p.read_text())
+        except (OSError, UnicodeDecodeError):
+            pass
+    return out
+
+
+def all_keys(texts, reg):
+    keys = set()
+    for text in texts:
+        for m in REF_IN_TEXT.finditer(text):
+            if short := reg.short(m[1]):
+                keys.add(f"{short}#{int(m[2])}")
+    return keys
+
+
+def src_repos():
+    """{short: owner/repo} from the checkouts under $ATC_SRC (upstream, else origin); the shortest
+    name wins when two checkouts share a repo."""
+    out = {}
+    if not SRC.is_dir():
+        return out
+    for d in sorted(SRC.iterdir(), key=lambda d: (len(d.name), d.name)):
+        if not (d / ".git").exists() or "--" in d.name:
+            continue
+        o, r = gh_owner_repo(git_in(d, "remote", "get-url", "upstream") or git_in(d, "remote", "get-url", "origin"))
+        if o and f"{o}/{r}" not in out.values():
+            out[d.name] = f"{o}/{r}"
+    return out
+
+
+def cmd_slug(args):
+    reg = Registry()
+    if args.backfill:
+        return slug_backfill(args, reg)
+    if args.fix:
+        return slug_fix(args, reg)
+    if not args.refs:
+        sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
+    keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
+    new = [k for k in keys if k not in reg.slugs]
+    failed = derive(reg, keys)
+    if failed:
+        sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (ATC_GH={os.environ.get('ATC_GH', 'gh')})")
+    save_registry(reg, args, f"chore(tasks): slug {', '.join(reg.ref(k) for k in new)}")
+    for k in keys:
+        if args.json:
+            print(json.dumps({"ref": k, "slug": reg.ref(k), "url": reg.url(k), "link": reg.link(k)}))
+        else:
+            print(reg.link(k) if args.link else reg.ref(k))
+
+
+def slug_fix(args, reg):
+    """Rewrite refs in files (in place, not committed) or stdin (to stdout). New numbers get a slug
+    from GitHub; --open touches only refs to issues and PRs open on GitHub."""
+    paths = args.refs or ["-"]
+    texts = {p: (sys.stdin.read() if p == "-" else Path(p).read_text()) for p in paths}
+    keys = set()
+    for text in texts.values():
+        keys |= {k for *_, k, _kind in ref_problems(text, reg)}
+        if args.link:
+            keys |= all_keys([text], reg)
+    failed = derive(reg, keys)
+    only = None
+    if args.open:
+        got = gh_many((reg.repos[k.split("#")[0]], int(k.split("#")[1])) for k in keys)
+        state = {k: (got.get((reg.repos[k.split("#")[0]], int(k.split("#")[1]))) or ("", ""))[1] for k in keys}
+        only = {k for k, st in state.items() if st == "open"}
+    for k in failed:
+        print(f"atc: GitHub has no title for {k}; left as is", file=sys.stderr)
+    for p, text in texts.items():
+        fixed = fix_text(text, reg, link=args.link, only=only)
+        if p == "-":
+            sys.stdout.write(fixed)
+        elif fixed != text:
+            Path(p).write_text(fixed)
+            print(f"fixed {p}", file=sys.stderr)
+    if reg.dirty:
+        save_registry(reg, args, "chore(tasks): slug new refs (atc slug --fix)")
+
+
+def slug_backfill(args, reg):
+    """Give every number the notes name a slug: repos from $ATC_SRC, slugs the notes use, the rest
+    from GitHub titles."""
+    for short, full in src_repos().items():
+        if not reg.short(full) and short not in reg.repos:
+            reg.repos[short] = full
+            reg.dirty = True
+    reg.index()
+    texts = read_texts(note_files())
+    for k, s in harvest(texts, reg).items():
+        if k not in reg.slugs:
+            reg.set(k, s)
+    keys = all_keys(texts, reg)
+    from_notes = len([k for k in keys if k in reg.slugs])
+    if args.dry_run:
+        print(f"{len(reg.repos)} repos, {len(keys)} numbers, {from_notes} with a slug in the notes")
+        print(f"{len(keys) - from_notes} to derive from GitHub titles (not fetched: --dry-run)")
+        return
+    failed = derive(reg, keys)
+    derived = len(keys) - from_notes - len(failed)
+    print(f"{len(reg.repos)} repos, {len(keys)} numbers: {from_notes} from the notes, {derived} from GitHub")
+    for k in sorted(failed):
+        print(f"  no title on GitHub: {k}")
+    save_registry(reg, args, "chore(tasks): slug backfill")
 
 
 # ---------------------------------------------------------------- agents (the session list)
@@ -1442,6 +1891,8 @@ def cmd_agents(args):
             room = BRIEF_WIDTH - len(right)
             line = line if len(line) <= room else line[: room - 1] + "…"
             print(f"{line:<{room}}{right}")
+
+
 # --- inbox: ATC -> agent messages in git (design: atc/workflow-design/agent-inbox.md) -------------
 
 APPEND_TO = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z @([A-Za-z][\w.-]*):\s*(.*)$")
@@ -1555,10 +2006,14 @@ def main():
     for op in ("done", "drop"):
         writer(op, ("ref", {}), ("why", {"nargs": "+"}))
     writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
+    bare = {"action": "store_true", "dest": "allow_bare", "help": "allow bare <repo>#<n> refs"}
     writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
+    sub.choices["note"].add_argument("--allow-bare", **bare)
     writer("create", ("topic", {}))
-    writer("append", ("ref", {}), ("text", {"nargs": "*"}))
-    writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"})).add_argument("-m", required=True)
+    writer("append", ("ref", {}), ("text", {"nargs": "*"})).add_argument("--allow-bare", **bare)
+    cm = writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"}))
+    cm.add_argument("-m", required=True)
+    cm.add_argument("--allow-bare", **bare)
     lg = sub.add_parser("log")
     lg.add_argument("--cursor", help="remember the last event seen under this name")
     lg.add_argument("--now", action="store_true", help="skip what came before; with --cursor, move it to now")
@@ -1592,6 +2047,14 @@ def main():
     tl = writer("tell", ("name", {}), ("title", {}))
     tl.add_argument("--topic", help="where the note goes (default: the topic of NAME's claim, else atc)")
     tl.add_argument("--request", action="store_true", help="Kind: request (something to do)")
+    tl.add_argument("--allow-bare", **bare)
+    sl = writer("slug", ("refs", {"nargs": "*", "metavar": "REF"}))
+    sl.add_argument("--link", action="store_true", help="[<repo>#<n>-<slug>](https://github.com/...) form")
+    sl.add_argument("--json", action="store_true")
+    sl.add_argument("--fix", action="store_true", help="rewrite refs in the PATHs (or - for stdin to stdout)")
+    sl.add_argument("--open", action="store_true", help="with --fix: only refs to issues/PRs open on GitHub")
+    sl.add_argument("--backfill", action="store_true", help="give every number in the notes a slug")
+    sl.add_argument("--dry-run", action="store_true", help="with --backfill: count, fetch nothing")
     ib = sub.add_parser("inbox")
     ib.add_argument("name")
     ib.add_argument("--cursor", help="default inbox-NAME")
@@ -1644,6 +2107,8 @@ def main():
         cmd_inbox(args)
     elif args.cmd == "branches":
         cmd_branches(args)
+    elif args.cmd == "slug":
+        cmd_slug(args)
     elif args.cmd == "spaces":
         cmd_spaces(args)
     elif args.cmd == "agents":

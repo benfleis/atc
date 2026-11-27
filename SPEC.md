@@ -101,6 +101,36 @@ A case-insensitive prefix of the title is enough if it matches exactly one entry
 and date; an exact title wins over prefixes. Refs appear in `blocked-by` and in the claims log.
 A ref into an archived topic still resolves, by the topic's old name, as closed.
 
+## PR and issue refs
+
+A GitHub issue or PR is written `<repo>#<n>-<slug>` (`uc#150-ccv2-default-schema`), or as a
+link that shows the same text: `[uc#150-ccv2-default-schema](https://github.com/duckdb/unity_catalog/issues/150)`
+(GitHub links the whole text; `issues/<n>` redirects to the PR when `<n>` is one). Files whose
+text syncs to GitHub (board cards) use the link form; elsewhere either form.
+
+The registry `atc/slugs.tsv` holds the one slug of each number, and the short name of each repo,
+tab-separated:
+
+```
+uc	duckdb/unity_catalog
+uc#150	ccv2-default-schema
+```
+
+A repo is known by its short name, its GitHub name (`unity_catalog`, `duckdb-delta`) and
+`owner/repo`. A new number gets the first four words of its GitHub title, stop words dropped
+(`atc slug`); edit a row by hand to choose another (old text keeps the old one).
+
+`note`, `append`, `tell` and `commit` refuse text that adds, outside code, `>` quotes and URLs:
+- a bare `<repo>#<n>` of a known repo,
+- a long repo name (`duckdb-delta#57-...` for `delta#57-...`),
+- another slug than the registry's.
+
+The message names the ref the registry has (or `atc slug <ref>` to make one); `--allow-bare`
+overrides. `commit` checks only the lines added vs `HEAD` in `.md` files; `atc check` reports
+the same for the uncommitted lines of the whole tree, uncounted. GitHub's own syntax
+(`owner/repo#n`, `#n`) and repos the registry does not name are left alone: there is no list of
+words to skip. Old text predates the rule and is not checked.
+
 ## Claims
 
 Claims are not in the TODO files. `atc/claims.log` is an append-only log, one event per line:
@@ -166,7 +196,10 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc attention [--json]` | the live pin, mute and hide records, with their ends. |
 | `atc tell NAME TITLE [--topic T] [--request] --as NAME` | a note addressed to agent NAME: `To: NAME` (and `Kind: request` with `--request`) under `Status:`, in topic T (default: the topic of NAME's claim, else `atc`); body from stdin, as for `note`. |
 | `atc inbox NAME [--cursor C] [--wait] [--pending] [--json]` | messages to NAME since its cursor (`inbox-NAME`; a new one starts at now): notes with `To: NAME` (the body is the message) and appended lines `- <stamp> @NAME: text`, by anyone but NAME; `--wait` blocks until there is one. `--pending`: those of the last 14 days with no later event by NAME on that entry (not answered). Read by the agent-side pi extension `atc-inbox` (pi-atc). |
-| `atc branches [REPO...] [--json]` | per repo under `$ATC_SRC` (default `/opt/workspace/src/d`, the ones with a `local/` dir): each open PR of ours (by us, from our fork, or with a local branch named like its head) with its slug (`<repo>#<n>-<words>`), head `owner:branch` and sha, the local push branch and its worktree (flagged if not at `local/<branch>[--pr<N>]`), `equal` / `ahead N` / `behind N` / `diverged N/M` vs GitHub (`?` if the GitHub head is not fetched), dirty files and commits behind the base (as of the last fetch); then worktree branches not tied to an open PR (`scratch` for `stack/*`, `tmp/*`). Read-only: one `gh pr list` per repo (`ATC_GH` overrides `gh`), no fetch. `--json`: one object per row. |
+| `atc branches [REPO...] [--json]` | per repo under `$ATC_SRC` (default `/opt/workspace/src/d`, the ones with a `local/` dir): each open PR of ours (by us, from our fork, or with a local branch named like its head) with its slug (the registry's, else from the title; see [PR and issue refs](#pr-and-issue-refs)), head `owner:branch` and sha, the local push branch and its worktree (flagged if not at `local/<branch>[--pr<N>]`), `equal` / `ahead N` / `behind N` / `diverged N/M` vs GitHub (`?` if the GitHub head is not fetched), dirty files and commits behind the base (as of the last fetch); then worktree branches not tied to an open PR (`scratch` for `stack/*`, `tmp/*`). Read-only: one `gh pr list` per repo (`ATC_GH` overrides `gh`), no fetch. `--json`: one object per row. |
+| `atc slug REF... [--link] [--json] [--as NAME]` | prints the slugged ref of each REF (`uc#150`, `owner/repo#150`, a GitHub URL); `--link` the link form. A number with no row gets one from its GitHub title (`gh api`; `ATC_GH` overrides `gh`), committed (needs `--as`); a repo with no row gets its GitHub name as short name. The commit line goes to stderr. See [PR and issue refs](#pr-and-issue-refs). |
+| `atc slug --fix [--open] [--link] PATH...\|- [--as NAME]` | rewrites bare, long-name and other-slug refs to the registry's ref, in place (not committed) or stdin to stdout; numbers with no row get one first. `--open`: only refs to issues and PRs open on GitHub. `--link`: the link form, slugged refs too; text already inside `[...](...)` stays plain. |
+| `atc slug --backfill [--dry-run] --as NAME` | adds a row for each repo under `$ATC_SRC` (upstream, else origin; the shortest dir name wins) and a slug for every number named in any `.md` file of the notes: the one the notes use most (the newer file wins a tie), else from the GitHub title. `--dry-run`: counts, fetches nothing. |
 | `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
 | `atc unarchive NAME --as NAME` | moves it back to its topic. |
 

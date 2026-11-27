@@ -38,6 +38,8 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
 - **Name PRs, issues and branches with context.** Never a bare `#151`: write
   `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
   replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
+  `atc slug <repo>#<n>` gives the one slug; pipe a prompt through `atc slug --fix -` before
+  `herdr agent prompt`.
   GitHub-facing text keeps GitHub's syntax (`Fixes #414`).
 - **A precondition rides with the go.** When telling the owner something is ready for his action (push, merge,
   post), put every precondition in the same sentence, before the action: "after `gh pr edit …`, merge #216", never

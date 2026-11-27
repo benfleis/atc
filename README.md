@@ -93,7 +93,8 @@ without an install:
 uvx pre-commit run --all-files
 ```
 
-Run the tests (a throwaway repo in a temp dir; takes a few seconds for the `--wait` case):
+`bin/check` runs ruff and every test; run it before main moves. One test alone (a throwaway repo
+in a temp dir; takes a few seconds for the `--wait` case):
 
 ```sh
 python3 tests/test_atc.py
