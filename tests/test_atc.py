@@ -583,10 +583,11 @@ def main():
         assert max(len(x) for x in out.splitlines()) <= 100, out
         # slugs: the registry, `atc slug`, and the refusal of bare refs in what is written
         (root / "atc").mkdir(exist_ok=True)
+        (root / "atc" / "repos.tsv").write_text("short\trepo\nweb\tacme/web\nuc\tacme/unity_catalog\n")
         (root / "atc" / "slugs.tsv").write_text(
-            "web\tacme/web\nuc\tacme/unity_catalog\nweb#3\tlogin-proxy\nuc#1\tfirst-thing\n"
+            "repo\tnumber\tslug\nacme/web\t3\tlogin-proxy\nacme/unity_catalog\t1\tfirst-thing\n"
         )
-        git("add", "atc/slugs.tsv")
+        git("add", "atc/repos.tsv", "atc/slugs.tsv")
         git("commit", "-q", "-m", "chore: slugs")
         ghs = Path(tmp) / "gh-issues"
         ghs.write_text(
@@ -618,8 +619,18 @@ def main():
         assert run("slug", "web#3", "--link") == "[web#3-login-proxy](https://github.com/acme/web/issues/3)\n"
         assert "--as" in run("slug", "web#7", ok=False, extra=senv)
         assert run("slug", "acme/web#7", "--as", "A1", extra=senv) == "web#7-add-x-thing\n"
-        assert "web#7\tadd-x-thing" in (root / "atc" / "slugs.tsv").read_text()
-        assert "chore(tasks): slug web#7-add-x-thing" in git("log", "-1", "--format=%s")
+        assert "acme/web\t7\tadd-x-thing\n" in (root / "atc" / "slugs.tsv").read_text()
+        # a repo with no short name goes by its GitHub name; its slugs make it known, no repos.tsv row
+        ghs2 = Path(tmp) / "gh-other"
+        ghs2.write_text('#!/bin/sh\necho \'{"title": "Kernel scan bug", "state": "open"}\'\n')
+        ghs2.chmod(0o755)
+        out = run("slug", "https://github.com/other/kernel-rs/pull/612", "--as", "A1", extra={"ATC_GH": str(ghs2)})
+        assert out == "kernel-rs#612-kernel-scan-bug\n", out
+        assert "other" not in (root / "atc" / "repos.tsv").read_text()
+        assert run("slug", "kernel-rs#612") == "kernel-rs#612-kernel-scan-bug\n"
+        err = run("note", "ops", "Kernel", "--as", "A1", stdin="see kernel-rs#612\n", ok=False)
+        assert "kernel-rs#612-kernel-scan-bug" in err, err
+        assert "chore(tasks): slug web#7-add-x-thing" in git("log", "-2", "--format=%s")
         assert "no title" in run("slug", "web#99", "--as", "A1", ok=False, extra=senv)
         assert json.loads(run("slug", "web#7", "--json"))["url"] == "https://github.com/acme/web/issues/7"
         # --fix: stdin to stdout; --open leaves closed ones; --link makes links, not links in links
@@ -653,7 +664,10 @@ def main():
         assert "to derive from GitHub titles (not fetched" in out, out
         run("slug", "--backfill", "--as", "A1", extra={**senv, "ATC_SRC": str(Path(tmp) / "nosrc")})
         reg = (root / "atc" / "slugs.tsv").read_text()
-        assert "web#20\tfrom-notes" in reg and "web#8\told-closed-bug" in reg, reg
+        assert "acme/web\t20\tfrom-notes\n" in reg and "acme/web\t8\told-closed-bug\n" in reg, reg
+        assert reg.startswith("repo\tnumber\tslug\n"), reg
+        (root / "atc" / "slugs.tsv").write_text("uc#1\tno-header\n")
+        assert "header" in run("slug", "uc#1", ok=False)
     print("ok")
 
 

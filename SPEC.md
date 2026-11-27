@@ -108,17 +108,35 @@ link that shows the same text: `[uc#150-ccv2-default-schema](https://github.com/
 (GitHub links the whole text; `issues/<n>` redirects to the PR when `<n>` is one). Files whose
 text syncs to GitHub (board cards) use the link form; elsewhere either form.
 
-The registry `atc/slugs.tsv` holds the one slug of each number, and the short name of each repo,
-tab-separated:
+Two tables, tab-separated, each with a header row, joined on `repo` (`owner/repo`):
+
+| file | columns | what | written by |
+| --- | --- | --- | --- |
+| `atc/repos.tsv` | `short`, `repo` | the short names refs use (`uc`, `az`): an alias table | hand; `--backfill` adds rows from `$ATC_SRC` |
+| `atc/slugs.tsv` | `repo`, `number`, `slug` | the one slug of each issue or PR | `atc slug`; a hand edit renames a slug |
 
 ```
+short	repo
 uc	duckdb/unity_catalog
-uc#150	ccv2-default-schema
 ```
 
-A repo is known by its short name, its GitHub name (`unity_catalog`, `duckdb-delta`) and
-`owner/repo`. A new number gets the first four words of its GitHub title, stop words dropped
-(`atc slug`); edit a row by hand to choose another (old text keeps the old one).
+```
+repo	number	slug
+duckdb/unity_catalog	150	ccv2-default-schema
+delta-io/delta-kernel-rs	612	kernel-scan-bug
+```
+
+A slug belongs to the issue, not to the short name: renaming a short name touches no slug. A repo
+with no short name goes by its GitHub name (`delta-kernel-rs#612-kernel-scan-bug`) and needs no
+`repos.tsv` row; its slugs make it known. A repo is known by its short name, its GitHub name
+(`unity_catalog`, `duckdb-delta`) and `owner/repo`. A new number gets the first four words of its
+GitHub title, stop words dropped (old text keeps whatever slug it was written with). The tables
+read as they are in DuckDB:
+
+```sql
+select coalesce(r.short, split_part(s.repo, '/', 2)) || '#' || s.number || '-' || s.slug as ref
+from 'atc/slugs.tsv' s left join 'atc/repos.tsv' r using (repo);
+```
 
 `note`, `append`, `tell` and `commit` refuse text that adds, outside code, `>` quotes and URLs:
 - a bare `<repo>#<n>` of a known repo,
@@ -197,9 +215,9 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc tell NAME TITLE [--topic T] [--request] --as NAME` | a note addressed to agent NAME: `To: NAME` (and `Kind: request` with `--request`) under `Status:`, in topic T (default: the topic of NAME's claim, else `atc`); body from stdin, as for `note`. |
 | `atc inbox NAME [--cursor C] [--wait] [--pending] [--json]` | messages to NAME since its cursor (`inbox-NAME`; a new one starts at now): notes with `To: NAME` (the body is the message) and appended lines `- <stamp> @NAME: text`, by anyone but NAME; `--wait` blocks until there is one. `--pending`: those of the last 14 days with no later event by NAME on that entry (not answered). Read by the agent-side pi extension `atc-inbox` (pi-atc). |
 | `atc branches [REPO...] [--json]` | per repo under `$ATC_SRC` (default `/opt/workspace/src/d`, the ones with a `local/` dir): each open PR of ours (by us, from our fork, or with a local branch named like its head) with its slug (the registry's, else from the title; see [PR and issue refs](#pr-and-issue-refs)), head `owner:branch` and sha, the local push branch and its worktree (flagged if not at `local/<branch>[--pr<N>]`), `equal` / `ahead N` / `behind N` / `diverged N/M` vs GitHub (`?` if the GitHub head is not fetched), dirty files and commits behind the base (as of the last fetch); then worktree branches not tied to an open PR (`scratch` for `stack/*`, `tmp/*`). Read-only: one `gh pr list` per repo (`ATC_GH` overrides `gh`), no fetch. `--json`: one object per row. |
-| `atc slug REF... [--link] [--json] [--as NAME]` | prints the slugged ref of each REF (`uc#150`, `owner/repo#150`, a GitHub URL); `--link` the link form. A number with no row gets one from its GitHub title (`gh api`; `ATC_GH` overrides `gh`), committed (needs `--as`); a repo with no row gets its GitHub name as short name. The commit line goes to stderr. See [PR and issue refs](#pr-and-issue-refs). |
+| `atc slug REF... [--link] [--json] [--as NAME]` | prints the slugged ref of each REF (`uc#150`, `owner/repo#150`, a GitHub URL); `--link` the link form. A number with no row gets one from its GitHub title (`gh api`; `ATC_GH` overrides `gh`), committed to `slugs.tsv` (needs `--as`). The commit line goes to stderr. See [PR and issue refs](#pr-and-issue-refs). |
 | `atc slug --fix [--open] [--link] PATH...\|- [--as NAME]` | rewrites bare, long-name and other-slug refs to the registry's ref, in place (not committed) or stdin to stdout; numbers with no row get one first. `--open`: only refs to issues and PRs open on GitHub. `--link`: the link form, slugged refs too; text already inside `[...](...)` stays plain. |
-| `atc slug --backfill [--dry-run] --as NAME` | adds a row for each repo under `$ATC_SRC` (upstream, else origin; the shortest dir name wins) and a slug for every number named in any `.md` file of the notes: the one the notes use most (the newer file wins a tie), else from the GitHub title. `--dry-run`: counts, fetches nothing. |
+| `atc slug --backfill [--dry-run] --as NAME` | adds a `repos.tsv` row for each repo under `$ATC_SRC` (upstream, else origin; the shortest dir name wins) and a `slugs.tsv` row for every number named in any `.md` file of the notes: the one the notes use most (the newer file wins a tie), else from the GitHub title. `--dry-run`: counts, fetches nothing. |
 | `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
 | `atc unarchive NAME --as NAME` | moves it back to its topic. |
 

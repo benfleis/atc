@@ -27,7 +27,7 @@
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
-  atc slug REF... [--link] [--json]  the one slug of <repo>#<n> (atc/slugs.tsv); a new one from the
+  atc slug REF... [--link] [--json]  the one slug of <repo>#<n> (atc/repos.tsv, atc/slugs.tsv); a new one from the
                                      GitHub title, recorded (needs --as)
   atc slug --fix [--open] [--link] PATH...|-
                                      rewrite bare refs in files (in place, uncommitted) or stdin
@@ -40,7 +40,7 @@
                                      messages to NAME: To: NAME notes, @NAME: appends
 
 note, append, tell and commit refuse text that adds a bare `<repo>#<n>` ref (a repo named in
-atc/slugs.tsv) and print the slugged ref; --allow-bare overrides. Every command that writes the
+atc/repos.tsv or atc/slugs.tsv) and print the slugged ref; --allow-bare overrides. Every command that writes the
 task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
 the entry heading; a unique prefix of the title is enough. `tasks` is the tool's old name and
@@ -1139,10 +1139,11 @@ def gh_owner_repo(url):
     return (m[1], m[2]) if m else (None, None)
 
 
-def slug(repo, n, title):
-    """The registry's slug (atc/slugs.tsv) when it has one, else one from the title (not recorded)."""
+def slug(repo, n, title, full=None):
+    """The registry's slug (atc/slugs.tsv) when it has one, else one from the title (not recorded).
+    repo: the checkout's dir name; full: its owner/repo, when known."""
     reg = Registry()
-    short = reg.short(repo) or repo
+    short = reg.short(full or repo) or repo
     return reg.ref(f"{short}#{n}") or f"{short}#{n}-{make_slug(title)}"
 
 
@@ -1217,7 +1218,7 @@ def branch_rows(repo):
                 "repo": name,
                 "kind": "pr",
                 "pr": pr["number"],
-                "slug": slug(name, pr["number"], pr["title"]),
+                "slug": slug(name, pr["number"], pr["title"], f"{up_owner}/{up_repo}"),
                 "draft": pr.get("isDraft", False),
                 "head": f"{owner}:{head}",
                 "gh_sha": pr["headRefOid"][:7],
@@ -1282,13 +1283,16 @@ def cmd_branches(args):
 
 # --- slugs: `<repo>#<n>-<slug>` refs (AGENTS.md "Referring to PRs, issues and branches") ---------
 #
-# The registry atc/slugs.tsv holds two kinds of rows, tab-separated:
-#   <short>  <owner>/<repo>        a repo's short name (uc, az, delta, ...)
-#   <short>#<n>  <slug>            the one slug of that issue or PR
-# The lint knows only the repos named there: no list of words to skip, and a new repo is known
-# once a row names it. It checks only text being added (old notes predate the rule).
+# Two tables, tab-separated with a header row (DuckDB: `read_csv('atc/slugs.tsv')`):
+#   atc/repos.tsv  short, repo          the short names (uc, az, delta): an alias table, by hand
+#   atc/slugs.tsv  repo, number, slug   the one slug of each issue or PR, by `atc slug`
+# They join on `repo` (owner/repo). A slug belongs to the issue, not to the short name. The lint
+# knows only the repos named there (repos.tsv, or a repo with a slug in slugs.tsv): no list of
+# words to skip. It checks only text being added (old notes predate the rule).
 
+REPOS = ROOT / "atc" / "repos.tsv"
 SLUGS = ROOT / "atc" / "slugs.tsv"
+REPOS_COLS, SLUGS_COLS = ("short", "repo"), ("repo", "number", "slug")
 SLUG_WORDS = 4
 STOP_WORDS = {"a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "is", "be", "by", "at", "as"}
 # A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then the
@@ -1301,72 +1305,117 @@ GH_REF = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+)(?:#|/(?:iss
 SHORT_REF = re.compile(r"^([A-Za-z][\w.-]*?)#(\d+)((?:-[a-z0-9]+)*)$")
 
 
+def read_tsv(path, cols):
+    """The rows of a tab-separated table whose first line is the header `cols`."""
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    if not lines or tuple(lines[0].split("\t")) != cols:
+        sys.exit(f"atc: {path}: the first line must be the header {chr(9).join(cols)!r} (tab-separated)")
+    rows = [tuple(x.strip() for x in line.split("\t")) for line in lines[1:]]
+    bad = [n for n, r in enumerate(rows, 2) if len(r) != len(cols)]
+    if bad:
+        sys.exit(f"atc: {path}:{bad[0]}: want {len(cols)} tab-separated columns")
+    return rows
+
+
+def write_tsv(path, cols, rows):
+    path.parent.mkdir(exist_ok=True)
+    tmp = path.with_name(f".{path.name}.atc-{os.getpid()}")
+    tmp.write_text("".join("\t".join(map(str, r)) + "\n" for r in [cols, *rows]))
+    os.replace(tmp, path)
+
+
 class Registry:
-    def __init__(self, path=None):
-        self.path = path or SLUGS
-        self.repos, self.slugs, self.dirty = {}, {}, False
-        if self.path.exists():
-            for line in self.path.read_text().splitlines():
-                if not line.strip() or line.startswith("#"):
-                    continue
-                k, _, v = line.partition("\t")
-                (self.slugs if "#" in k else self.repos)[k.strip()] = v.strip()
+    """The two tables. A key is a ref without its slug, by the name refs use: `uc#150`, or
+    `delta-kernel-rs#612` for a repo with no short name."""
+
+    def __init__(self, repos_path=None, slugs_path=None):
+        self.repos_path, self.slugs_path = repos_path or REPOS, slugs_path or SLUGS
+        self.repos = dict(read_tsv(self.repos_path, REPOS_COLS))  # short -> owner/repo
+        self.by_num = {}  # (owner/repo, n) -> slug
+        for repo, n, slug in read_tsv(self.slugs_path, SLUGS_COLS):
+            if not n.isdigit():
+                sys.exit(f"atc: {self.slugs_path}: not a number: {n!r}")
+            self.by_num[(repo, int(n))] = slug
+        self.dirty = set()
         self.index()
 
     def index(self):
-        """Other names of a repo: its GitHub name (`duckdb-delta`) and `owner/repo`."""
-        self.alias = {}
+        """Every name of a repo -> owner/repo: its short name, its GitHub name (`duckdb-delta`),
+        `owner/repo`; and owner/repo -> the name refs use (the short name, else the GitHub name)."""
+        self.alias, self.name = {}, {}
+        for full in sorted({f for f, _ in self.by_num} - set(self.repos.values())):
+            self.alias.setdefault(full.split("/")[-1].lower(), full)
+            self.alias[full.lower()], self.name[full] = full, full.split("/")[-1]
         for short, full in self.repos.items():
-            self.alias[full.lower()] = short
-            self.alias.setdefault(full.split("/")[-1].lower(), short)
-        for short in self.repos:
-            self.alias[short.lower()] = short
+            self.alias[full.split("/")[-1].lower()] = self.alias[full.lower()] = full
+        for short, full in self.repos.items():
+            self.alias[short.lower()] = full
+            self.name.setdefault(full, short)
+            if len(short) < len(self.name[full]):
+                self.name[full] = short
 
     def short(self, name):
-        return self.alias.get(name.lower())
+        """The name refs use for a repo known by any of its names, or None."""
+        full = self.alias.get(name.lower())
+        return self.name.get(full) if full else None
+
+    def num(self, key):
+        """`uc#150` -> ("duckdb/unity_catalog", 150)."""
+        name, n = key.split("#")
+        return self.alias[name.lower()], int(n)
+
+    def slug(self, key):
+        name = key.split("#")[0].lower()
+        return self.by_num.get(self.num(key)) if name in self.alias else None
 
     def ref(self, key):
         """`uc#150` -> `uc#150-ccv2-default-schema`, or None."""
-        s = self.slugs.get(key)
+        s = self.slug(key)
         return f"{key}-{s}" if s else None
 
     def url(self, key):
-        short, n = key.split("#")
-        return f"https://github.com/{self.repos[short]}/issues/{n}"
+        full, n = self.num(key)
+        return f"https://github.com/{full}/issues/{n}"
 
     def link(self, key):
         return f"[{self.ref(key)}]({self.url(key)})"
 
     def add_repo(self, full):
-        """The short name of owner/repo; a repo not named yet gets its GitHub name."""
-        short = self.short(full)
-        if short:
-            return short
-        short = full.split("/")[-1]
-        if short in self.repos:
-            sys.exit(f"atc: {short} names {self.repos[short]} already; add a row for {full} to {SLUGS}")
-        self.repos[short] = full
-        self.alias[full.lower()] = self.alias[short.lower()] = short
-        self.dirty = True
-        return short
+        """The name refs use for owner/repo. A repo with no row goes by its GitHub name (it gets
+        no repos.tsv row; its slugs make it known)."""
+        if name := self.short(full):
+            return name
+        name = full.split("/")[-1]
+        if name.lower() in self.alias:
+            sys.exit(f"atc: {name} names {self.alias[name.lower()]} already; give {full} a short name in {REPOS}")
+        self.alias[full.lower()] = self.alias[name.lower()] = full
+        self.name[full] = name
+        return name
+
+    def add_short(self, short, full):
+        if short.lower() not in self.alias and full.lower() not in self.alias:
+            self.repos[short] = full
+            self.dirty.add("repos")
 
     def set(self, key, slug):
-        if self.slugs.get(key) != slug:
-            self.slugs[key], self.dirty = slug, True
+        k = self.num(key)
+        if self.by_num.get(k) != slug:
+            self.by_num[k] = slug
+            self.dirty.add("slugs")
 
     def save(self):
-        head = (
-            "# atc slug registry: `<short>\\t<owner>/<repo>` and `<short>#<n>\\t<slug>`, one slug per number.\n"
-            "# Written by `atc slug`; hand edits are fine (a renamed slug changes no old text).\n"
-        )
-        num = lambda k: (k.split("#")[0], int(k.split("#")[1]))
-        rows = [f"{k}\t{v}" for k, v in sorted(self.repos.items())]
-        rows += [f"{k}\t{v}" for k, v in sorted(self.slugs.items(), key=lambda kv: num(kv[0]))]
-        self.path.parent.mkdir(exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.atc-{os.getpid()}")
-        tmp.write_text(head + "\n".join(rows) + "\n")
-        os.replace(tmp, self.path)
-        self.dirty = False
+        """Write the tables that changed; the paths written, for the commit."""
+        out = []
+        if "repos" in self.dirty:
+            write_tsv(self.repos_path, REPOS_COLS, sorted(self.repos.items()))
+            out.append(self.repos_path)
+        if "slugs" in self.dirty:
+            write_tsv(self.slugs_path, SLUGS_COLS, [(r, n, s) for (r, n), s in sorted(self.by_num.items())])
+            out.append(self.slugs_path)
+        self.dirty = set()
+        return out
 
 
 def make_slug(title):
@@ -1431,7 +1480,7 @@ def ref_problems(text, reg, lines=None):
                 kind = "bare"
             elif m[1] != short:
                 kind = "long name"
-            elif key in reg.slugs and reg.slugs[key] != have:
+            elif reg.slug(key) and reg.slug(key) != have:
                 kind = "other slug"
             else:
                 continue
@@ -1487,7 +1536,7 @@ def added_lines(paths=None, cached=False):
 
 def changed_problems(paths=None):
     reg = Registry()
-    if not reg.repos:
+    if not reg.alias:
         return reg, []
     res = []
     for rel, nums in sorted(added_lines(paths).items()):
@@ -1507,19 +1556,18 @@ def parse_ref(s, reg):
     if m := SHORT_REF.match(s):
         short = reg.short(m[1])
         if not short:
-            sys.exit(f"atc: no repo named {m[1]!r} in {SLUGS}; give owner/repo#{m[2]}")
+            sys.exit(f"atc: no repo named {m[1]!r} in {REPOS} or {SLUGS}; give owner/repo#{m[2]}")
         return short, int(m[2])
     sys.exit(f"atc: not a ref: {s!r}; give <repo>#<n>, owner/repo#<n> or a GitHub URL")
 
 
 def derive(reg, keys):
     """Give every key with no slug one from its GitHub title; report the ones GitHub did not answer."""
-    missing = [k for k in keys if k not in reg.slugs]
-    got = gh_many((reg.repos[k.split("#")[0]], int(k.split("#")[1])) for k in missing)
+    missing = [k for k in keys if not reg.slug(k)]
+    got = gh_many(reg.num(k) for k in missing)
     failed = []
     for k in missing:
-        short, n = k.split("#")
-        info = got.get((reg.repos[short], int(n)))
+        info = got.get(reg.num(k))
         if info:
             reg.set(k, make_slug(info[0]))
         else:
@@ -1532,12 +1580,12 @@ def save_registry(reg, args, msg):
         return
     agent = agent_name(args)
     require_repo()
-    reg.save()
+    paths = reg.save()
     # The commit line goes to stderr: stdout is the slug, for `$(atc slug ...)`.
     from contextlib import redirect_stdout
 
     with redirect_stdout(sys.stderr):
-        commit([SLUGS], msg, agent)
+        commit(paths, msg, agent)
 
 
 def fix_text(text, reg, link=False, only=None):
@@ -1550,9 +1598,9 @@ def fix_text(text, reg, link=False, only=None):
         for m in REF_IN_TEXT.finditer(line):
             short = reg.short(m[1])
             key = f"{short}#{int(m[2])}" if short else None
-            if not key or key not in reg.slugs or (only is not None and key not in only):
+            if not key or not reg.slug(key) or (only is not None and key not in only):
                 continue
-            plain = m[1] == short and m[3][1:] == reg.slugs[key]
+            plain = m[1] == short and m[3][1:] == reg.slug(key)
             raw = lines[i]  # the masked line has the link target blanked
             in_link = raw[: m.start()].endswith("[") and raw[m.end() :].startswith("](")
             if plain and (not link or in_link):
@@ -1638,7 +1686,7 @@ def cmd_slug(args):
     if not args.refs:
         sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
     keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
-    new = [k for k in keys if k not in reg.slugs]
+    new = [k for k in keys if not reg.slug(k)]
     failed = derive(reg, keys)
     if failed:
         sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (ATC_GH={os.environ.get('ATC_GH', 'gh')})")
@@ -1663,8 +1711,8 @@ def slug_fix(args, reg):
     failed = derive(reg, keys)
     only = None
     if args.open:
-        got = gh_many((reg.repos[k.split("#")[0]], int(k.split("#")[1])) for k in keys)
-        state = {k: (got.get((reg.repos[k.split("#")[0]], int(k.split("#")[1]))) or ("", ""))[1] for k in keys}
+        got = gh_many(reg.num(k) for k in keys)
+        state = {k: (got.get(reg.num(k)) or ("", ""))[1] for k in keys}
         only = {k for k, st in state.items() if st == "open"}
     for k in failed:
         print(f"atc: GitHub has no title for {k}; left as is", file=sys.stderr)
@@ -1683,16 +1731,14 @@ def slug_backfill(args, reg):
     """Give every number the notes name a slug: repos from $ATC_SRC, slugs the notes use, the rest
     from GitHub titles."""
     for short, full in src_repos().items():
-        if not reg.short(full) and short not in reg.repos:
-            reg.repos[short] = full
-            reg.dirty = True
+        reg.add_short(short, full)
     reg.index()
     texts = read_texts(note_files())
     for k, s in harvest(texts, reg).items():
-        if k not in reg.slugs:
+        if not reg.slug(k):
             reg.set(k, s)
     keys = all_keys(texts, reg)
-    from_notes = len([k for k in keys if k in reg.slugs])
+    from_notes = len([k for k in keys if reg.slug(k)])
     if args.dry_run:
         print(f"{len(reg.repos)} repos, {len(keys)} numbers, {from_notes} with a slug in the notes")
         print(f"{len(keys) - from_notes} to derive from GitHub titles (not fetched: --dry-run)")
