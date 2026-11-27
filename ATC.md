@@ -36,7 +36,7 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
 - **Work items go through `atc`.** An agent claims its TODO entry before it starts and sets
   its `Status:` when it stops (see [SPEC.md](SPEC.md)).
 - **Name PRs, issues and branches with context.** Never a bare `#151`: write
-  `<repo>#<n>-<slug>` (`delta#418-nested-interval-abort`) and `<repo>:<branch>`, in ATC's
+  `<repo>#<n>--<slug>` (`delta#418--nested-interval-abort`) and `<repo>:<branch>`, in ATC's
   replies, prompts and entries alike (rule and examples: `config/agents/AGENTS.md`).
   `atc slug <repo>#<n>` gives the one slug; pipe a prompt through `atc slug --fix -` before
   `herdr agent prompt`.

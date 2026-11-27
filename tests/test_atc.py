@@ -564,7 +564,7 @@ def main():
         rows = [json.loads(x) for x in run("branches", "--json", extra=benv).splitlines()]
         pr7 = next(r for r in rows if r.get("pr") == 7)
         assert (pr7["slug"], pr7["branch"], pr7["worktree"], pr7["convention"]) == (
-            "web#7-add-x-thing",
+            "web#7--add-x-thing",
             "feat/x",
             "local/feat/x--pr7",
             True,
@@ -577,9 +577,9 @@ def main():
             r for r in rows if r.get("branch") == "stack/y"
         ).items()
         out = run("branches", "web", extra=benv)
-        assert "web#7-add-x-thing" in out and "[ahead 1, 1 dirty, 1 behind main]" in out and "no local branch" in out, (
-            out
-        )
+        assert (
+            "web#7--add-x-thing" in out and "[ahead 1, 1 dirty, 1 behind main]" in out and "no local branch" in out
+        ), out
         assert max(len(x) for x in out.splitlines()) <= 100, out
         # slugs: the registry, `atc slug`, and the refusal of bare refs in what is written
         (root / "atc").mkdir(exist_ok=True)
@@ -599,65 +599,80 @@ def main():
         ghs.chmod(0o755)
         senv = {"ATC_GH": str(ghs)}
         err = run("note", "ops", "Proxy follow-up", "--as", "A1", stdin="See web#3.\n", ok=False)
-        assert "bare ref web#3 -> web#3-login-proxy" in err and "--allow-bare" in err, err
+        assert "bare ref web#3 -> web#3--login-proxy" in err and "--allow-bare" in err, err
         err = run("note", "ops", "Proxy web#3", "--as", "A1", ok=False)
-        assert "web#3-login-proxy" in err, err
-        err = run("note", "ops", "Old name", "--as", "A1", stdin="unity_catalog#1-first-thing\n", ok=False)
-        assert "long name ref unity_catalog#1-first-thing -> uc#1-first-thing" in err, err
-        err = run("note", "ops", "Other slug", "--as", "A1", stdin="web#3-other-words\n", ok=False)
-        assert "other slug ref web#3-other-words" in err, err
+        assert "web#3--login-proxy" in err, err
+        err = run("note", "ops", "Old name", "--as", "A1", stdin="unity_catalog#1--first-thing\n", ok=False)
+        assert "long name ref unity_catalog#1--first-thing -> uc#1--first-thing" in err, err
+        err = run("note", "ops", "Old form", "--as", "A1", stdin="web#3-login-proxy\n", ok=False)
+        assert "single dash ref web#3-login-proxy -> web#3--login-proxy" in err, err
+        # --dashes: the one-time move; everywhere but URLs, known repos only, the slug as written
+        text = (
+            "## 2026-10-14: web#3-login-proxy and web#3-older-words\n"
+            "`web#9-in-code` other#4-x acme/web#3 https://x.test/web#3-y web#3--done web#3 web#3-5\n"
+        )
+        out = run("slug", "--dashes", "-", stdin=text)
+        want = (
+            "## 2026-10-14: web#3--login-proxy and web#3--older-words\n"
+            "`web#9--in-code` other#4-x acme/web#3 https://x.test/web#3-y web#3--done web#3 web#3-5\n"
+        )
+        assert out == want, out
+        err = run("note", "ops", "Other slug", "--as", "A1", stdin="web#3--other-words\n", ok=False)
+        assert "other slug ref web#3--other-words" in err, err
         ok_body = (
-            "See web#3-login-proxy, acme/web#3, `web#4`, https://github.com/acme/web/issues/5, #6,\n"
-            "[web#3-login-proxy](https://github.com/acme/web/issues/3) and other#9.\n\n"
+            "See web#3--login-proxy, acme/web#3, `web#4`, https://github.com/acme/web/issues/5, #6,\n"
+            "[web#3--login-proxy](https://github.com/acme/web/issues/3) and other#9.\n\n"
             "> quoted web#11\n\n```\nweb#12\n```\n"
         )
         run("note", "ops", "Proxy follow-up", "--as", "A1", stdin=ok_body)
         run("note", "ops", "Bare on purpose", "--as", "A1", "--allow-bare", stdin="web#3\n")
         err = run("append", "ops/2026-10-14: New runner", "about web#3", "--as", "A1", ok=False)
         assert "bare ref web#3" in err, err
-        assert run("slug", "web#3") == "web#3-login-proxy\n"
-        assert run("slug", "web#3", "--link") == "[web#3-login-proxy](https://github.com/acme/web/issues/3)\n"
+        assert run("slug", "web#3") == "web#3--login-proxy\n"
+        assert run("slug", "web#3", "--link") == "[web#3--login-proxy](https://github.com/acme/web/issues/3)\n"
         assert "--as" in run("slug", "web#7", ok=False, extra=senv)
-        assert run("slug", "acme/web#7", "--as", "A1", extra=senv) == "web#7-add-x-thing\n"
+        assert run("slug", "acme/web#7", "--as", "A1", extra=senv) == "web#7--add-x-thing\n"
         assert "acme/web\t7\tadd-x-thing\n" in (root / "atc" / "slugs.tsv").read_text()
         # a repo with no short name goes by its GitHub name; its slugs make it known, no repos.tsv row
         ghs2 = Path(tmp) / "gh-other"
         ghs2.write_text('#!/bin/sh\necho \'{"title": "Kernel scan bug", "state": "open"}\'\n')
         ghs2.chmod(0o755)
         out = run("slug", "https://github.com/other/kernel-rs/pull/612", "--as", "A1", extra={"ATC_GH": str(ghs2)})
-        assert out == "kernel-rs#612-kernel-scan-bug\n", out
+        assert out == "kernel-rs#612--kernel-scan-bug\n", out
         assert "other" not in (root / "atc" / "repos.tsv").read_text()
-        assert run("slug", "kernel-rs#612") == "kernel-rs#612-kernel-scan-bug\n"
+        assert run("slug", "kernel-rs#612") == "kernel-rs#612--kernel-scan-bug\n"
         err = run("note", "ops", "Kernel", "--as", "A1", stdin="see kernel-rs#612\n", ok=False)
-        assert "kernel-rs#612-kernel-scan-bug" in err, err
-        assert "chore(tasks): slug web#7-add-x-thing" in git("log", "-2", "--format=%s")
+        assert "kernel-rs#612--kernel-scan-bug" in err, err
+        assert "chore(tasks): slug web#7--add-x-thing" in git("log", "-2", "--format=%s")
         assert "no title" in run("slug", "web#99", "--as", "A1", ok=False, extra=senv)
         assert json.loads(run("slug", "web#7", "--json"))["url"] == "https://github.com/acme/web/issues/7"
         # --fix: stdin to stdout; --open leaves closed ones; --link makes links, not links in links
         text = "web#3, web#7 and web#8; `web#7`\n"
         out = run("slug", "--fix", "-", "--as", "A1", stdin=text, extra=senv)
-        assert out == "web#3-login-proxy, web#7-add-x-thing and web#8-old-closed-bug; `web#7`\n", out
+        assert out == "web#3--login-proxy, web#7--add-x-thing and web#8--old-closed-bug; `web#7`\n", out
         out = run("slug", "--fix", "--open", "-", stdin="web#7 and web#8\n", extra=senv)
-        assert out == "web#7-add-x-thing and web#8\n", out
-        text = "[web#3](https://github.com/acme/web/issues/3) and web#3-login-proxy\n"
+        assert out == "web#7--add-x-thing and web#8\n", out
+        text = "[web#3](https://github.com/acme/web/issues/3) and web#3--login-proxy\n"
         out = run("slug", "--fix", "--link", "-", stdin=text)
-        link = "[web#3-login-proxy](https://github.com/acme/web/issues/3)"
+        link = "[web#3--login-proxy](https://github.com/acme/web/issues/3)"
         assert out == f"{link} and {link}\n", out
         # commit refuses added bare refs in .md files; check reports them, uncounted
         (root / "reviews").mkdir(exist_ok=True)
         (root / "reviews" / "r.md").write_text("Looked at web#3.\n")
         err = run("commit", "reviews/r.md", "-m", "docs: r", "--as", "A1", ok=False)
-        assert "reviews/r.md:1: bare ref web#3 -> web#3-login-proxy" in err, err
+        assert "reviews/r.md:1: bare ref web#3 -> web#3--login-proxy" in err, err
         assert "style: reviews/r.md:1: bare ref web#3" in run("check")
         run("slug", "--fix", str(root / "reviews" / "r.md"))
-        assert (root / "reviews" / "r.md").read_text() == "Looked at web#3-login-proxy.\n"
+        assert (root / "reviews" / "r.md").read_text() == "Looked at web#3--login-proxy.\n"
         run("commit", "reviews/r.md", "-m", "docs: r", "--as", "A1")
         with open(root / "ops" / "TODO.md", "a") as f:
             f.write("\nweb#7 later\n")
-        assert "style: ops/TODO.md:" in run("check") and "bare ref web#7 -> web#7-add-x-thing" in run("check")
+        assert "style: ops/TODO.md:" in run("check") and "bare ref web#7 -> web#7--add-x-thing" in run("check")
         git("checkout", "ops/TODO.md")
         # backfill: slugs the notes use, the rest from GitHub
-        (root / "ops" / "more.md").write_text("web#7-add-x-thing web#20-from-notes web#20-from-notes web#20-x web#8\n")
+        (root / "ops" / "more.md").write_text(
+            "web#7--add-x-thing web#20-from-notes web#20--from-notes web#20--x web#8\n"
+        )
         git("add", "ops/more.md")
         git("commit", "-q", "-m", "chore: more")
         out = run("slug", "--backfill", "--dry-run", extra={"ATC_SRC": str(Path(tmp) / "nosrc")})

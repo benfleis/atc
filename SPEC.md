@@ -68,7 +68,7 @@ Status: <status>
 - `To: NAME[, NAME]` addresses an entry to agents (`atc tell`); an appended line that starts
   `@NAME:` addresses that line. Agents get both through `atc inbox`; they answer on the entry.
 - A question that stops work names it in a `Blocks: <what>` field (e.g. `Blocks: merge
-  delta#418-nested-interval-abort`); the view shows it (⛔), puts it first and jumps to it (`]b`).
+  delta#418--nested-interval-abort`); the view shows it (⛔), puts it first and jumps to it (`]b`).
 
 ### Text
 
@@ -103,9 +103,11 @@ A ref into an archived topic still resolves, by the topic's old name, as closed.
 
 ## PR and issue refs
 
-A GitHub issue or PR is written `<repo>#<n>-<slug>` (`uc#150-ccv2-default-schema`), or as a
-link that shows the same text: `[uc#150-ccv2-default-schema](https://github.com/duckdb/unity_catalog/issues/150)`
-(GitHub links the whole text; `issues/<n>` redirects to the PR when `<n>` is one). Files whose
+A GitHub issue or PR is written `<repo>#<n>--<slug>` (`uc#150--ccv2-default-schema`), or as a
+link that shows the same text: `[uc#150--ccv2-default-schema](https://github.com/duckdb/unity_catalog/issues/150)`
+(GitHub links the whole text; `issues/<n>` redirects to the PR when `<n>` is one). The double
+dash parts the ref from its words at a glance, as in the board's `issue-<N>--<slug>.md`; a slug
+starts with a letter (`delta#420-423` is a range, not a ref). Files whose
 text syncs to GitHub (board cards) use the link form; elsewhere either form.
 
 Two tables, tab-separated, each with a header row, joined on `repo` (`owner/repo`):
@@ -127,7 +129,7 @@ delta-io/delta-kernel-rs	612	kernel-scan-bug
 ```
 
 A slug belongs to the issue, not to the short name: renaming a short name touches no slug. A repo
-with no short name goes by its GitHub name (`delta-kernel-rs#612-kernel-scan-bug`) and needs no
+with no short name goes by its GitHub name (`delta-kernel-rs#612--kernel-scan-bug`) and needs no
 `repos.tsv` row; its slugs make it known. A repo is known by its short name, its GitHub name
 (`unity_catalog`, `duckdb-delta`) and `owner/repo`. A new number gets the first four words of its
 GitHub title, stop words dropped (old text keeps whatever slug it was written with). The tables
@@ -140,7 +142,8 @@ from 'atc/slugs.tsv' s left join 'atc/repos.tsv' r using (repo);
 
 `note`, `append`, `tell` and `commit` refuse text that adds, outside code, `>` quotes and URLs:
 - a bare `<repo>#<n>` of a known repo,
-- a long repo name (`duckdb-delta#57-...` for `delta#57-...`),
+- a long repo name (`duckdb-delta#57--...` for `delta#57--...`),
+- the old single dash (`uc#150-ccv2-default-schema`),
 - another slug than the registry's.
 
 The message names the ref the registry has (or `atc slug <ref>` to make one); `--allow-bare`
@@ -218,6 +221,7 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc slug REF... [--link] [--json] [--as NAME]` | prints the slugged ref of each REF (`uc#150`, `owner/repo#150`, a GitHub URL); `--link` the link form. A number with no row gets one from its GitHub title (`gh api`; `ATC_GH` overrides `gh`), committed to `slugs.tsv` (needs `--as`). The commit line goes to stderr. See [PR and issue refs](#pr-and-issue-refs). |
 | `atc slug --fix [--open] [--link] PATH...\|- [--as NAME]` | rewrites bare, long-name and other-slug refs to the registry's ref, in place (not committed) or stdin to stdout; numbers with no row get one first. `--open`: only refs to issues and PRs open on GitHub. `--link`: the link form, slugged refs too; text already inside `[...](...)` stays plain. |
 | `atc slug --backfill [--dry-run] --as NAME` | adds a `repos.tsv` row for each repo under `$ATC_SRC` (upstream, else origin; the shortest dir name wins) and a `slugs.tsv` row for every number named in any `.md` file of the notes: the one the notes use most (the newer file wins a tie), else from the GitHub title. `--dry-run`: counts, fetches nothing. |
+| `atc slug --dashes PATH...\|-` | the one-time move to the double dash: `<repo>#<n>-<slug>` becomes `<repo>#<n>--<slug>`, the slug as written, in place (not committed); a dir means its `.md` and `.log` files. Mechanical: everywhere but URLs (entry titles, `claims.log`, code alike, so refs to entries stay equal), known repos only. Run it over every tree at once (state/tasks, the board worktree, the docs), and with no agent mid-write. |
 | `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
 | `atc unarchive NAME --as NAME` | moves it back to its topic. |
 

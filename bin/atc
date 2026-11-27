@@ -27,12 +27,13 @@
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
-  atc slug REF... [--link] [--json]  the one slug of <repo>#<n> (atc/repos.tsv, atc/slugs.tsv); a new one from the
-                                     GitHub title, recorded (needs --as)
+  atc slug REF... [--link] [--json]  <repo>#<n>--<slug>, the one slug (atc/repos.tsv, atc/slugs.tsv);
+                                     a new one from the GitHub title, recorded (needs --as)
   atc slug --fix [--open] [--link] PATH...|-
                                      rewrite bare refs in files (in place, uncommitted) or stdin
   atc slug --backfill [--dry-run] --as NAME
                                      give every number the notes name a slug
+  atc slug --dashes PATH...|-        the one-time move of `<repo>#<n>-<slug>` to `<repo>#<n>--<slug>`
   atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
   atc tell NAME TITLE [--request] --as NAME
                                      a note to an agent (To: NAME); body from stdin
@@ -549,7 +550,7 @@ def cmd_commit(args):
         _, probs = changed_problems([repo_path(p) for p in args.paths])
         if probs:
             sys.exit(
-                "atc: refs must be `<repo>#<n>-<slug>` (AGENTS.md); in the added lines:\n"
+                "atc: refs must be `<repo>#<n>--<slug>` (AGENTS.md); in the added lines:\n"
                 + "\n".join(probs)
                 + "\nFix them (`atc slug --fix PATH` rewrites a file), or pass --allow-bare."
             )
@@ -1144,7 +1145,7 @@ def slug(repo, n, title, full=None):
     repo: the checkout's dir name; full: its owner/repo, when known."""
     reg = Registry()
     short = reg.short(full or repo) or repo
-    return reg.ref(f"{short}#{n}") or f"{short}#{n}-{make_slug(title)}"
+    return reg.ref(f"{short}#{n}") or f"{short}#{n}--{make_slug(title)}"
 
 
 def worktrees(repo):
@@ -1281,7 +1282,7 @@ def cmd_branches(args):
                 print(f"      {r['kind']:<8} {r['branch']} @ {r['local_sha']} in {r['worktree']}"[:100])
 
 
-# --- slugs: `<repo>#<n>-<slug>` refs (AGENTS.md "Referring to PRs, issues and branches") ---------
+# --- slugs: `<repo>#<n>--<slug>` refs (AGENTS.md "Referring to PRs, issues and branches") ---------
 #
 # Two tables, tab-separated with a header row (DuckDB: `read_csv('atc/slugs.tsv')`):
 #   atc/repos.tsv  short, repo          the short names (uc, az, delta): an alias table, by hand
@@ -1295,14 +1296,16 @@ SLUGS = ROOT / "atc" / "slugs.tsv"
 REPOS_COLS, SLUGS_COLS = ("short", "repo"), ("repo", "number", "slug")
 SLUG_WORDS = 4
 STOP_WORDS = {"a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "is", "be", "by", "at", "as"}
-# A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then the
-# slug words if any. `uc#150-Foo` (an odd slug) is left alone rather than called bare.
-REF_IN_TEXT = re.compile(r"(?<![\w/.#-])([A-Za-z][\w.-]*?)#(\d+)((?:-[a-z0-9]+)*)(?![\w#]|-\w)")
+# A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then `--`
+# and the slug words if any (`-`: the old form). Groups: name, number, `--` or `-`, slug.
+# A slug starts with a letter (`delta#420-423` is a range). `uc#150--Foo` (an odd slug) is left
+# alone rather than called bare.
+REF_IN_TEXT = re.compile(r"(?<![\w/.#-])([A-Za-z][\w.-]*?)#(\d+)(?:(--?)([a-z][a-z0-9]*(?:-[a-z0-9]+)*))?(?![\w#]|-\w)")
 CODE_SPAN = re.compile(r"(`+).*?\1")
 URL = re.compile(r"<?https?://[^\s>)]*>?")
 LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
 GH_REF = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+)(?:#|/(?:issues|pull)/)(\d+)\b")
-SHORT_REF = re.compile(r"^([A-Za-z][\w.-]*?)#(\d+)((?:-[a-z0-9]+)*)$")
+SHORT_REF = re.compile(r"^([A-Za-z][\w.-]*?)#(\d+)(?:--?[a-z0-9]+(?:-[a-z0-9]+)*)?$")
 
 
 def read_tsv(path, cols):
@@ -1371,9 +1374,9 @@ class Registry:
         return self.by_num.get(self.num(key)) if name in self.alias else None
 
     def ref(self, key):
-        """`uc#150` -> `uc#150-ccv2-default-schema`, or None."""
+        """`uc#150` -> `uc#150--ccv2-default-schema`, or None."""
         s = self.slug(key)
-        return f"{key}-{s}" if s else None
+        return f"{key}--{s}" if s else None
 
     def url(self, key):
         full, n = self.num(key)
@@ -1475,11 +1478,13 @@ def ref_problems(text, reg, lines=None):
             short = reg.short(m[1])
             if not short:
                 continue
-            key, have = f"{short}#{int(m[2])}", m[3][1:]
+            key, have = f"{short}#{int(m[2])}", m[4]
             if not have:
                 kind = "bare"
             elif m[1] != short:
                 kind = "long name"
+            elif m[3] == "-":
+                kind = "single dash"
             elif reg.slug(key) and reg.slug(key) != have:
                 kind = "other slug"
             else:
@@ -1505,7 +1510,7 @@ def refuse_bare(text, where, args):
         return
     msg = "\n".join(problem_lines(probs, reg, where))
     sys.exit(
-        f"atc: refs must be `<repo>#<n>-<slug>` (AGENTS.md):\n{msg}\n"
+        f"atc: refs must be `<repo>#<n>--<slug>` (AGENTS.md):\n{msg}\n"
         "Fix the text (`atc slug --fix -` rewrites it), or pass --allow-bare."
     )
 
@@ -1549,7 +1554,7 @@ def changed_problems(paths=None):
 
 
 def parse_ref(s, reg):
-    """(short, n) for `uc#150`, `uc#150-any-slug`, `owner/repo#150` or a GitHub issue/PR URL."""
+    """(short, n) for `uc#150`, `uc#150--any-slug`, `owner/repo#150` or a GitHub issue/PR URL."""
     s = s.strip()
     if m := GH_REF.match(s):
         return reg.add_repo(f"{m[1]}/{m[2]}"), int(m[3])
@@ -1600,7 +1605,7 @@ def fix_text(text, reg, link=False, only=None):
             key = f"{short}#{int(m[2])}" if short else None
             if not key or not reg.slug(key) or (only is not None and key not in only):
                 continue
-            plain = m[1] == short and m[3][1:] == reg.slug(key)
+            plain = m[1] == short and m[3] == "--" and m[4] == reg.slug(key)
             raw = lines[i]  # the masked line has the link target blanked
             in_link = raw[: m.start()].endswith("[") and raw[m.end() :].startswith("](")
             if plain and (not link or in_link):
@@ -1612,6 +1617,51 @@ def fix_text(text, reg, link=False, only=None):
     return "\n".join(lines)
 
 
+def dash_text(text, reg):
+    """(text with `<repo>#<n>-<slug>` as `<repo>#<n>--<slug>`, count): the one-time move to the
+    double dash. Mechanical: everywhere but URLs (titles, claims, code alike, so refs to entries
+    stay equal), known repos only, the slug as written."""
+    out, count = [], 0
+    for line in text.split("\n"):
+        blank = list(line)
+        for m in URL.finditer(line):
+            blank[m.start() : m.end()] = " " * (m.end() - m.start())
+        edits = [m.start(3) for m in REF_IN_TEXT.finditer("".join(blank)) if m[3] == "-" and reg.short(m[1])]
+        for at in reversed(edits):
+            line = line[:at] + "-" + line[at:]
+        count += len(edits)
+        out.append(line)
+    return "\n".join(out), count
+
+
+def slug_dashes(args, reg):
+    """Rewrite single-dash refs in the PATHs (files, or dirs: their .md and .log files) in place."""
+    if not reg.alias:
+        sys.exit(f"atc: no repos in {REPOS} or {SLUGS}; run atc slug --backfill first")
+    if args.refs == ["-"]:
+        sys.stdout.write(dash_text(sys.stdin.read(), reg)[0])
+        return
+    files = []
+    for p in map(Path, args.refs):
+        files += (
+            sorted(x for x in p.rglob("*") if x.suffix in (".md", ".log") and ".git" not in x.parts)
+            if p.is_dir()
+            else [p]
+        )
+    total = 0
+    for f in files:
+        try:
+            text = f.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        new, n = dash_text(text, reg)
+        if n:
+            f.write_text(new)
+            total += n
+            print(f"{n:5} {f}")
+    print(f"{total} refs in {len(files)} files")
+
+
 def harvest(texts, reg):
     """The slugs the notes use: key -> the most used, the later file winning a tie."""
     from collections import Counter
@@ -1620,8 +1670,8 @@ def harvest(texts, reg):
     for order, text in enumerate(texts):
         for m in REF_IN_TEXT.finditer(text):
             short = reg.short(m[1])
-            if short and m[3]:
-                k = (f"{short}#{int(m[2])}", m[3][1:])
+            if short and m[4]:
+                k = (f"{short}#{int(m[2])}", m[4])
                 seen[k] += 1
                 last[k] = order
     best = {}
@@ -1683,6 +1733,8 @@ def cmd_slug(args):
         return slug_backfill(args, reg)
     if args.fix:
         return slug_fix(args, reg)
+    if args.dashes:
+        return slug_dashes(args, reg)
     if not args.refs:
         sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
     keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
@@ -2095,11 +2147,12 @@ def main():
     tl.add_argument("--request", action="store_true", help="Kind: request (something to do)")
     tl.add_argument("--allow-bare", **bare)
     sl = writer("slug", ("refs", {"nargs": "*", "metavar": "REF"}))
-    sl.add_argument("--link", action="store_true", help="[<repo>#<n>-<slug>](https://github.com/...) form")
+    sl.add_argument("--link", action="store_true", help="[<repo>#<n>--<slug>](https://github.com/...) form")
     sl.add_argument("--json", action="store_true")
     sl.add_argument("--fix", action="store_true", help="rewrite refs in the PATHs (or - for stdin to stdout)")
     sl.add_argument("--open", action="store_true", help="with --fix: only refs to issues/PRs open on GitHub")
     sl.add_argument("--backfill", action="store_true", help="give every number in the notes a slug")
+    sl.add_argument("--dashes", action="store_true", help="rewrite <repo>#<n>-<slug> as <repo>#<n>--<slug> in PATHs")
     sl.add_argument("--dry-run", action="store_true", help="with --backfill: count, fetch nothing")
     ib = sub.add_parser("inbox")
     ib.add_argument("name")
