@@ -594,6 +594,8 @@ def main():
             '#!/bin/sh\ncase "$2" in\n'
             'repos/acme/web/issues/7) echo \'{"title": "Add the X thing", "state": "open"}\';;\n'
             'repos/acme/web/issues/8) echo \'{"title": "Old closed bug", "state": "closed"}\';;\n'
+            'repos/acme/web/issues/31) echo \'{"title": "fix: Same words", "state": "open"}\';;\n'
+            'repos/acme/web/issues/32) echo \'{"title": "[1.5] feat: Can\u2019t cut off", "state": "open"}\';;\n'
             "*) exit 1;;\nesac\n"
         )
         ghs.chmod(0o755)
@@ -672,6 +674,7 @@ def main():
         # backfill: slugs the notes use, the rest from GitHub
         (root / "ops" / "more.md").write_text(
             "web#7--add-x-thing web#20-from-notes web#20--from-notes web#20--x web#8\n"
+            "web#30--same-words web#30--same-words web#31--same-words web#32--feat-cut-off-title\n"
         )
         git("add", "ops/more.md")
         git("commit", "-q", "-m", "chore: more")
@@ -681,6 +684,10 @@ def main():
         reg = (root / "atc" / "slugs.tsv").read_text()
         assert "acme/web\t20\tfrom-notes\n" in reg and "acme/web\t8\told-closed-bug\n" in reg, reg
         assert reg.startswith("repo\tnumber\tslug\n"), reg
+        # one slug per number and per repo: web#31 loses `same-words` to web#30 (used more) and
+        # takes more title words; a cut-off commit title in the notes is not kept
+        assert "acme/web\t30\tsame-words\n" in reg and "acme/web\t31\tsame-words-2\n" in reg, reg
+        assert "acme/web\t32\tcant-cut-off\n" in reg, reg
         (root / "atc" / "slugs.tsv").write_text("uc#1\tno-header\n")
         assert "header" in run("slug", "uc#1", ok=False)
     print("ok")

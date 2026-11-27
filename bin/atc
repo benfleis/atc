@@ -1295,7 +1295,17 @@ REPOS = ROOT / "atc" / "repos.tsv"
 SLUGS = ROOT / "atc" / "slugs.tsv"
 REPOS_COLS, SLUGS_COLS = ("short", "repo"), ("repo", "number", "slug")
 SLUG_WORDS = 4
-STOP_WORDS = {"a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "is", "be", "by", "at", "as"}
+STOP_WORDS = {
+    *("a", "an", "the", "of", "to", "and", "or", "in", "into", "on", "for", "with", "from", "by", "at", "as"),
+    *("is", "are", "be", "it", "its", "i", "am", "we", "do", "does", "this", "that", "when", "please"),
+}
+SLUG_MAX_WORDS = 5  # a notes slug longer than this is a cut-off title, not a chosen slug
+COMMIT_TYPES = ("feat", "fix", "chore", "test", "ci", "docs", "wip", "refactor", "build", "perf", "automated")
+# Leading `## `, `[1.5]`, `feature request:`, `word:` and commit types (`feat(x):`, `Chore/`).
+TITLE_PREFIX = re.compile(
+    r"^\s*(?:#+\s+|\[[^\]]*\]\s*|feature request\s*:?\s*|[a-z]+(?:\([^)]*\))?!?:\s*"
+    rf"|(?:{'|'.join(COMMIT_TYPES)})(?:\([^)]*\))?!?/\s*)+"
+)
 # A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then `--`
 # and the slug words if any (`-`: the old form). Groups: name, number, `--` or `-`, slug.
 # A slug starts with a letter (`delta#420-423` is a range). `uc#150--Foo` (an odd slug) is left
@@ -1348,16 +1358,21 @@ class Registry:
         """Every name of a repo -> owner/repo: its short name, its GitHub name (`duckdb-delta`),
         `owner/repo`; and owner/repo -> the name refs use (the short name, else the GitHub name)."""
         self.alias, self.name = {}, {}
-        for full in sorted({f for f, _ in self.by_num} - set(self.repos.values())):
-            self.alias.setdefault(full.split("/")[-1].lower(), full)
-            self.alias[full.lower()], self.name[full] = full, full.split("/")[-1]
         for short, full in self.repos.items():
             self.alias[full.split("/")[-1].lower()] = self.alias[full.lower()] = full
         for short, full in self.repos.items():
             self.alias[short.lower()] = full
-            self.name.setdefault(full, short)
-            if len(short) < len(self.name[full]):
+            if full not in self.name or len(short) < len(self.name[full]):
                 self.name[full] = short
+        # A repo with slugs but no short name goes by its GitHub name, or by owner/repo when
+        # another repo has that name (`delta-io/delta` next to `delta`).
+        for full in sorted({f for f, _ in self.by_num} - set(self.repos.values())):
+            gh_name = full.split("/")[-1]
+            self.alias[full.lower()] = full
+            if self.alias.setdefault(gh_name.lower(), full) == full:
+                self.name[full] = gh_name
+            else:
+                self.name[full] = full
 
     def short(self, name):
         """The name refs use for a repo known by any of its names, or None."""
@@ -1402,6 +1417,9 @@ class Registry:
             self.repos[short] = full
             self.dirty.add("repos")
 
+    def taken(self, full):
+        return {s for (r, _), s in self.by_num.items() if r == full}
+
     def set(self, key, slug):
         k = self.num(key)
         if self.by_num.get(k) != slug:
@@ -1421,9 +1439,37 @@ class Registry:
         return out
 
 
-def make_slug(title):
-    words = [w for w in re.findall(r"[a-z0-9]+", title.lower()) if w not in STOP_WORDS]
-    return "-".join(words[:SLUG_WORDS]) or "untitled"
+def title_words(title):
+    """A title's words for a slug: no prefix, apostrophes or stop words; versions joined (`v2.0.1`
+    -> `v201`, as the notes write them); no number first (a slug starts with a letter)."""
+    t = TITLE_PREFIX.sub("", re.sub(r"['\u2019]", "", title.lower()))
+    t = re.sub(r"(?<=\w)\.(?=\d)", "", t)
+    words = [w for w in re.findall(r"[a-z0-9]+", t) if w not in STOP_WORDS]
+    while words and not words[0][0].isalpha():
+        words.pop(0)
+    return words or ["untitled"]
+
+
+def make_slug(title, taken=()):
+    """The first SLUG_WORDS words of the title; more (up to SLUG_MAX_WORDS), then `-2`, `-3`, ...
+    when that slug names another number of the same repo."""
+    words = title_words(title)
+    for n in range(SLUG_WORDS, SLUG_MAX_WORDS + 1):
+        s = "-".join(words[:n])
+        if s not in taken:
+            return s
+        if n >= len(words):
+            break
+    base, i = "-".join(words[:SLUG_WORDS]), 2
+    while f"{base}-{i}" in taken:
+        i += 1
+    return f"{base}-{i}"
+
+
+def chosen_slug(s):
+    """A slug the notes may keep: a few words, starting with a letter, not a commit title."""
+    words = s.split("-")
+    return len(words) <= SLUG_MAX_WORDS and s[:1].isalpha() and words[0] not in COMMIT_TYPES
 
 
 def gh_issue(full, n):
@@ -1574,7 +1620,7 @@ def derive(reg, keys):
     for k in missing:
         info = got.get(reg.num(k))
         if info:
-            reg.set(k, make_slug(info[0]))
+            reg.set(k, make_slug(info[0], reg.taken(reg.num(k)[0])))
         else:
             failed.append(k)
     return failed
@@ -1663,22 +1709,34 @@ def slug_dashes(args, reg):
 
 
 def harvest(texts, reg):
-    """The slugs the notes use: key -> the most used, the later file winning a tie."""
+    """The slugs the notes use in prose (not code, quotes or URLs), chosen ones only (see
+    chosen_slug): key -> [(slug, uses), ...], the most used first, the later file winning a tie."""
     from collections import Counter
 
     seen, last = Counter(), {}
     for order, text in enumerate(texts):
-        for m in REF_IN_TEXT.finditer(text):
+        for m in REF_IN_TEXT.finditer("\n".join(masked_lines(text))):
             short = reg.short(m[1])
-            if short and m[4]:
+            if short and m[4] and chosen_slug(m[4]):
                 k = (f"{short}#{int(m[2])}", m[4])
                 seen[k] += 1
                 last[k] = order
-    best = {}
-    for (key, s), c in seen.items():
-        if key not in best or (c, last[(key, s)]) > best[key][1]:
-            best[key] = (s, (c, last[(key, s)]))
-    return {k: v[0] for k, v in best.items()}
+    out = {}
+    for (key, s), c in sorted(seen.items(), key=lambda kv: (-kv[1], -last[kv[0]])):
+        out.setdefault(key, []).append((s, c))
+    return out
+
+
+def assign(reg, cands):
+    """Give each key with no slug the first of its candidates that no other number of its repo has;
+    the key whose best candidate is used most picks first. Keys left over get theirs from GitHub."""
+    for key, opts in sorted(cands.items(), key=lambda kv: -kv[1][0][1]):
+        if reg.slug(key):
+            continue
+        taken = reg.taken(reg.num(key)[0])
+        pick = next((s for s, _ in opts if s not in taken), None)
+        if pick:
+            reg.set(key, pick)
 
 
 def note_files():
@@ -1706,7 +1764,7 @@ def read_texts(paths):
 def all_keys(texts, reg):
     keys = set()
     for text in texts:
-        for m in REF_IN_TEXT.finditer(text):
+        for m in REF_IN_TEXT.finditer("\n".join(masked_lines(text))):
             if short := reg.short(m[1]):
                 keys.add(f"{short}#{int(m[2])}")
     return keys
@@ -1786,18 +1844,16 @@ def slug_backfill(args, reg):
         reg.add_short(short, full)
     reg.index()
     texts = read_texts(note_files())
-    for k, s in harvest(texts, reg).items():
-        if not reg.slug(k):
-            reg.set(k, s)
+    assign(reg, harvest(texts, reg))
     keys = all_keys(texts, reg)
     from_notes = len([k for k in keys if reg.slug(k)])
     if args.dry_run:
-        print(f"{len(reg.repos)} repos, {len(keys)} numbers, {from_notes} with a slug in the notes")
+        print(f"{len(reg.repos)} repos, {len(keys)} numbers, {from_notes} with a slug already")
         print(f"{len(keys) - from_notes} to derive from GitHub titles (not fetched: --dry-run)")
         return
     failed = derive(reg, keys)
     derived = len(keys) - from_notes - len(failed)
-    print(f"{len(reg.repos)} repos, {len(keys)} numbers: {from_notes} from the notes, {derived} from GitHub")
+    print(f"{len(reg.repos)} repos, {len(keys)} numbers: {from_notes} had a slug, {derived} new from GitHub")
     for k in sorted(failed):
         print(f"  no title on GitHub: {k}")
     save_registry(reg, args, "chore(tasks): slug backfill")
