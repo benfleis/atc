@@ -7,9 +7,12 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 ATC = Path(__file__).resolve().parent.parent / "bin" / "atc"
+# `atc note` dates an entry by the real local day (ATC_NOW fixes only times).
+DAY = date.today().isoformat()
 FAILS, COUNT = [], [0]
 
 
@@ -51,13 +54,13 @@ def main():
     sh("commit", "-qm", "init")
     atc("create", "web", "--as", "ME-SETUP")
     atc("note", "web", "Login fails", "--as", "LOGIN-FIX", stdin="")
-    atc("claim", "web/2026-11-18: Login fails", "--as", "LOGIN-FIX")
+    atc("claim", f"web/{DAY}: Login fails", "--as", "LOGIN-FIX")
     atc("note", "web", "Which proxy?", "--as", "ASKER", stdin="")
     todo = repo / "web" / "TODO.md"
     todo.write_text(
         todo.read_text().replace(
-            "## 2026-11-18: Which proxy?\n\nStatus: open\n",
-            "## 2026-11-18: Which proxy?\n\nStatus: open\nKind: question\n",
+            f"## {DAY}: Which proxy?\n\nStatus: open\n",
+            f"## {DAY}: Which proxy?\n\nStatus: open\nKind: question\n",
         )
     )
     atc("commit", "web/TODO.md", "-m", "chore: question kind", "--as", "ASKER")
@@ -103,11 +106,11 @@ def main():
         and rows["LOGIN-FIX"]["session"] == "/s/LOGIN-FIX.jsonl",
     )
     check("working: herdr working", rows["LOGIN-FIX"]["group"] == "working" and rows["LOGIN-FIX"]["state"] == "working")
-    check("claims listed", rows["LOGIN-FIX"]["claims"] == ["web/2026-11-18: Login fails"])
+    check("claims listed", rows["LOGIN-FIX"]["claims"] == [f"web/{DAY}: Login fails"])
     check(
         "needs you: an open question it filed, its title as text",
         rows["ASKER"]["group"] == "needs_you"
-        and rows["ASKER"]["questions"] == ["web/2026-11-18: Which proxy?"]
+        and rows["ASKER"]["questions"] == [f"web/{DAY}: Which proxy?"]
         and rows["ASKER"]["text"] == "Which proxy?"
         and rows["ASKER"]["text_from"] == "question"
         and rows["ASKER"]["right"] == "1 q",
