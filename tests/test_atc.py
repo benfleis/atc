@@ -654,6 +654,10 @@ def main():
         assert out == "web#3--login-proxy, web#7--add-x-thing and web#8--old-closed-bug; `web#7`\n", out
         out = run("slug", "--fix", "--open", "-", stdin="web#7 and web#8\n", extra=senv)
         assert out == "web#7--add-x-thing and web#8\n", out
+        text = "## 2026-10-12: web#3 fails\nParent: web/2026-10-12: web#3\n- 2026-10-12 web#3 fails\n"
+        text += "- 2026-10-12 10:00Z web#3\n"
+        out = run("slug", "--fix", "-", stdin=text)
+        assert out == text.replace("10:00Z web#3", "10:00Z web#3--login-proxy"), out
         text = "[web#3](https://github.com/acme/web/issues/3) and web#3--login-proxy\n"
         out = run("slug", "--fix", "--link", "-", stdin=text)
         link = "[web#3--login-proxy](https://github.com/acme/web/issues/3)"

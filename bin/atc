@@ -1639,12 +1639,20 @@ def save_registry(reg, args, msg):
         commit(paths, msg, agent)
 
 
+# Lines whose text is, or must match, an entry title: headings, fields (`Parent:`, `Status:
+# blocked-by ...`) and priority items (`- <date> <title>`, not an appended `- <date> <HH:MM>Z`).
+NAMES_AN_ENTRY = re.compile(r"^(?:## |[A-Z][a-z]+: |- (?:\d{4}-\d{2}(?:-\d{2})?|undated) (?!\d\d:\d\dZ))")
+
+
 def fix_text(text, reg, link=False, only=None):
     """text with bare or long-name refs rewritten to the registry's slug (or link); with link, also
-    slugged refs outside a link. Refs in code, quotes and URLs stay. only: keys to touch."""
+    slugged refs outside a link. Refs in code, quotes and URLs stay, and so do lines that name an
+    entry (a changed title would orphan its claims and priority items). only: keys to touch."""
     lines = text.split("\n")
     masked = masked_lines(text)
     for i, line in enumerate(masked):
+        if NAMES_AN_ENTRY.match(lines[i]):
+            continue
         edits = []
         for m in REF_IN_TEXT.finditer(line):
             short = reg.short(m[1])
