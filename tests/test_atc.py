@@ -619,6 +619,13 @@ def main():
             "`web#9--in-code` other#4-x acme/web#3 https://x.test/web#3-y web#3--done web#3 web#3-5\n"
         )
         assert out == want, out
+        # after --dashes, an old single-dash ref still finds the entry; old commit subjects read new
+        run("note", "ops", "web#3--login-proxy follow-up", "--as", "A1")
+        run("claim", f"ops/{today}: web#3-login-proxy follow", "--as", "A1")
+        assert f"A1 claim ops/{today}: web#3--login-proxy follow-up" in (root / "atc" / "claims.log").read_text()
+        git("commit", "-q", "--allow-empty", "-m", f"chore(tasks): append ops/{today}: web#3-login-proxy follow-up")
+        assert events()[-1]["ref"] == f"ops/{today}: web#3--login-proxy follow-up", events()[-1]
+        run("release", f"ops/{today}: web#3-login-proxy follow-up", "--as", "A1")
         err = run("note", "ops", "Other slug", "--as", "A1", stdin="web#3--other-words\n", ok=False)
         assert "other slug ref web#3--other-words" in err, err
         ok_body = (
