@@ -426,7 +426,41 @@ def main():
         code == 0 and len([n for n in GH if n > 21]) == 4 and not FAIL_ONCE,
     )
     check("sync-state asks once per step", len(prompts) == 7 and all("step" in p for p in prompts))
-    check("sync-state run: all done", code == 0 and f"{len(plan['ops'])}/{len(plan['ops'])} done" in o)
+    nops = len(plan["ops"])
+    check(
+        "sync-state run: the rest ran, the one recorded by the failed run skipped",
+        code == 0 and f"{nops - 1} run, 1 skipped (already run)" in o,
+    )
+    # the stale plan, as the owner met it on 11-30: every operation already ran
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
+    lines = o.splitlines()
+    check(
+        "dry run of a plan that already ran: header says 0 to do, with the date",
+        re.search(
+            rf"^plan \w+ \(made [^)]+\): {nops} operations, {nops} already run on \d{{4}}-\d\d-\d\d, 0 to do$", lines[0]
+        ),
+    )
+    check(
+        "dry run: each operation marked 'already run <time>', not 'done'",
+        sum("already run 20" in x for x in lines) == nops and not any(re.match(r"^\s*\d+\. done ", x) for x in lines),
+    )
+    check(
+        "dry run: one line says nothing is new, and where the checkout is",
+        "Nothing new: all" in o and "Is tasks pulled? Your checkout" in o and lines[-1].startswith("✅ 0 to do"),
+    )
+    code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
+    check(
+        "--run of a plan that already ran: 0 run, nothing asked",
+        code == 0 and "0 to do" in o and "run this step" not in o,
+    )
+    # a progress file from before the times were kept: the file's time stands in
+    sd = Path(os.environ["SYNC_STATE_DIR"])
+    pf = next(sd.glob("*.done"))
+    st = json.loads(pf.read_text())
+    st.pop("at", None)
+    pf.write_text(json.dumps(st))
+    code, o, _e = run_main(ss, ["sync-state", "--repo", str(repo), str(laptop_plan)])
+    check("an old progress file: still says already run, with the file's date", f"{nops} already run on 20" in o)
     check(
         "GitHub: #20 is an epic, Long-running, body has the section",
         GH[20]["issueType"] == {"name": "Epic"}

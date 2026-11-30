@@ -42,6 +42,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # ---- the allowlist: what a plan may ask gh to do --------------------------------------------
@@ -282,6 +283,31 @@ def repair_hint(op: dict, url: str) -> str:
     return " ".join(out)
 
 
+def plan_made(plan: dict, repo: str) -> str:
+    """When the box made the plan: its `made` field, else the date of the commit it was made from."""
+    if plan.get("made"):
+        return plan["made"][:16].replace("T", " ")
+    r = subprocess.run(
+        ["git", "-C", repo, "show", "-s", "--format=%ci", plan["workboard"]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return r.stdout.strip()[:16] if r.returncode == 0 and r.stdout.strip() else "date unknown"
+
+
+def checkout(repo: str) -> str:
+    """Where the owner's checkout is, for the stale-pull hint."""
+    r = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%h %ci"], capture_output=True, text=True, check=False)
+    b = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=False
+    )
+    if r.returncode != 0:
+        return f"({repo} is not a git checkout)"
+    sha, date = r.stdout.split(" ", 1)
+    return f"Your checkout ({repo}, {b.stdout.strip()}) is at {sha} from {date.strip()[:16]}."
+
+
 def main() -> int:
     global REPOS, PROJECT
     REPOS, PROJECT = read_conf()
@@ -316,13 +342,27 @@ def main() -> int:
         raise SystemExit(f"{state_path} belongs to another plan; move it away first")
     state["workboard"] = plan["workboard"]
 
+    state.setdefault("at", {})
+    old_time = (
+        time.strftime("%Y-%m-%d %H:%M", time.localtime(state_path.stat().st_mtime)) if state_path.exists() else None
+    )
+
+    def ran(i):  # when operation i ran: its own time, else (older progress files) the file's
+        return state["at"].get(str(i)) or old_time
+
+    nops, already = len(plan["ops"]), [i for i in range(len(plan["ops"])) if i in state["done"]]
+    dates = sorted({ran(i)[:10] for i in already if ran(i)})
+    when = dates[0] if len(dates) == 1 else f"{dates[0]}..{dates[-1]}" if dates else "an earlier run"
+    print(
+        f"plan {plan['workboard'][:7]} (made {plan_made(plan, repo)}): {nops} operations, "
+        f"{len(already)} already run{' on ' + when if already else ''}, {nops - len(already)} to do\n"
+    )
     captured, problems = set(state["urls"]), 0
-    print(f"plan from workboard {plan['workboard'][:7]}: {len(plan['ops'])} operations\n")
     for i, op in enumerate(plan["ops"]):
         bad = check(op, captured)
         if op.get("capture"):
             captured.add(op["capture"])
-        done = "done " if i in state["done"] else ""
+        done = f"already run {ran(i) or ''} · " if i in state["done"] else ""
         body = f"  < tl;dr of {op['body']['card']}" if "body" in op else ""
         print(f"{i + 1:2}. {done}{op['why']}\n    gh {' '.join(op['gh'])}{body}")
         if (
@@ -349,6 +389,12 @@ def main() -> int:
             print(f"make its repos line:  repos = {json.dumps(sorted(REPOS | set(wanted)))}")
         print(f"\n❌ {problems} problem(s): nothing runs.")
         return 1
+    if len(already) == nops:
+        print(
+            f"\nNothing new: all {nops} operations of this plan already ran ({when}). Is tasks pulled? {checkout(repo)}"
+        )
+        print(f"\n✅ 0 to do, {nops} already run")
+        return 0
     if not run:
         if GH != "gh":  # a guard such as gh-mine: ask it about every command now, before any runs
             blocked = 0
@@ -365,6 +411,7 @@ def main() -> int:
         return 0
 
     # one prompt per step (a card: its create or edits, then its fields); commands run in order
+    ran_now = []
     steps = {}
     for i, op in enumerate(plan["ops"]):
         if i not in state["done"]:
@@ -397,6 +444,7 @@ def main() -> int:
                 if url:
                     state["urls"][op["capture"]] = url
                     state["done"].append(i)
+                    state["at"][str(i)] = time.strftime("%Y-%m-%d %H:%M")
                     state_path.write_text(json.dumps(state, indent=1) + "\n")
                     print(f"  {i + 1}. already exists: {url} (its card marker); recorded, not created again")
         idx = [i for i in idx if i not in state["done"]]
@@ -437,9 +485,11 @@ def main() -> int:
                 state["urls"][op["capture"]] = url
                 print(f"  -> {url}")
             state["done"].append(i)
+            state["at"][str(i)] = time.strftime("%Y-%m-%d %H:%M")
             state_path.write_text(json.dumps(state, indent=1) + "\n")
+            ran_now.append(i)
         print(f"  ✅ step {k}/{len(steps)} done")
-    print(f"\n✅ {len(state['done'])}/{len(plan['ops'])} done; progress in {state_path}")
+    print(f"\n✅ {len(ran_now)} run, {len(already)} skipped (already run); progress in {state_path}")
     return 0
 
 
