@@ -805,6 +805,18 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
     return ops, manual, notes
 
 
+def link_check(cards: dict, ops: list) -> list:
+    """`atc slug --check-links` on the tl;dr of every card whose body the plan posts; its lines."""
+    out = []
+    for path in sorted({o["body"]["card"] for o in ops if "body" in o}):
+        tldr = parse_card(cards[path])["sections"].get("tl;dr", "")
+        p = subprocess.run(
+            [str(HERE / "atc"), "slug", "--check-links", "-"], input=tldr, capture_output=True, text=True, check=False
+        )
+        out += [f"{path} (tl;dr){line.removeprefix('-')}" for line in (p.stdout + p.stderr).splitlines()]
+    return out
+
+
 def cmd_plan(a) -> int:
     sources = [s for s in load_sources(a.sources) if s.writer == "laptop:gh"]
     dirty = [
@@ -844,6 +856,13 @@ def cmd_plan(a) -> int:
         plan["ops"] += ops
         plan["manual"] += manual
         plan["notes"] += notes
+    unlinked = link_check(cards, plan["ops"])
+    if unlinked:
+        raise RuntimeError(
+            "plan: a card's tl;dr goes to GitHub, so its refs must be links, "
+            "[<repo>#<n>--<slug>](https://github.com/...) (`atc slug --fix --link <card>` rewrites them; "
+            "commit, then plan again):\n  " + "\n  ".join(unlinked)
+        )
     out = WORKTREE / "board" / "outbox" / "plan.json"
     if not plan["ops"]:
         for line in plan["manual"] + plan["notes"]:

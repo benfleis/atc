@@ -669,6 +669,11 @@ def main():
         text = "# Card about web#3\n- [ ] github:acme/web#9 (task) web#3 child\n\nsee `ops/x: web#3\nfoo` and web#3\n"
         out = run("slug", "--fix", "-", stdin=text)
         assert out == text.replace("and web#3", "and web#3--login-proxy"), out
+        # --check-links: text that syncs to GitHub writes every ref as a link
+        ok_text = "see [web#3--login-proxy](https://github.com/acme/web/issues/3), `web#3`, acme/web#3\n"
+        assert run("slug", "--check-links", "-", stdin=ok_text) == ""
+        err = run("slug", "--check-links", "-", stdin="see web#3--login-proxy\nand web#77\n", ok=False)
+        assert "-:1: ref not as a link" in err and "-:2: bare ref web#77, no slug yet" in err, err
         text = "[web#3](https://github.com/acme/web/issues/3) and web#3--login-proxy\n"
         out = run("slug", "--fix", "--link", "-", stdin=text)
         link = "[web#3--login-proxy](https://github.com/acme/web/issues/3)"

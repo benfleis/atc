@@ -34,6 +34,7 @@
   atc slug --backfill [--dry-run] --as NAME
                                      give every number the notes name a slug
   atc slug --dashes PATH...|-        the one-time move of `<repo>#<n>-<slug>` to `<repo>#<n>--<slug>`
+  atc slug --check-links PATH...|-   exit 1 if a ref is not a link (text that syncs to GitHub)
   atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
   atc tell NAME TITLE [--request] --as NAME
                                      a note to an agent (To: NAME); body from stdin
@@ -1858,6 +1859,8 @@ def cmd_slug(args):
         return slug_fix(args, reg)
     if args.dashes:
         return slug_dashes(args, reg)
+    if args.check_links:
+        return slug_check_links(args, reg)
     if not args.refs:
         sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
     keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
@@ -1900,6 +1903,32 @@ def slug_fix(args, reg):
             print(f"fixed {p}", file=sys.stderr)
     if reg.dirty:
         save_registry(reg, args, "chore(tasks): slug new refs (atc slug --fix)")
+
+
+def link_problems(text, reg):
+    """[(line, message)] for refs a GitHub-synced text must write as links: every ref to a known
+    repo outside code and quotes that `--fix --link` would rewrite, or that has no slug yet."""
+    out = []
+    fixed = fix_text(text, reg, link=True).split("\n")
+    for i, (a, b) in enumerate(zip(text.split("\n"), fixed), 1):
+        if a != b:
+            out.append((i, f"ref not as a link: {a.strip()[:60]!r} -> {b.strip()[:90]!r}"))
+    for n, _a, _b, found, key, _kind in ref_problems(text, reg):
+        if not reg.slug(key):
+            out.append((n, f"bare ref {found}, no slug yet: atc slug {key} --as <you>"))
+    return sorted(out)
+
+
+def slug_check_links(args, reg):
+    """Exit 1 listing the refs in the PATHs (or stdin) that are not links (see link_problems)."""
+    bad = 0
+    for p in args.refs or ["-"]:
+        text = sys.stdin.read() if p == "-" else Path(p).read_text()
+        for n, msg in link_problems(text, reg):
+            print(f"{p}:{n}: {msg}")
+            bad += 1
+    if bad:
+        sys.exit(1)
 
 
 def slug_backfill(args, reg):
@@ -2273,6 +2302,9 @@ def main():
     sl.add_argument("--fix", action="store_true", help="rewrite refs in the PATHs (or - for stdin to stdout)")
     sl.add_argument("--open", action="store_true", help="with --fix: only refs to issues/PRs open on GitHub")
     sl.add_argument("--backfill", action="store_true", help="give every number in the notes a slug")
+    sl.add_argument(
+        "--check-links", action="store_true", help="exit 1 if a ref in PATHs (or -) is not a link (synced text)"
+    )
     sl.add_argument("--dashes", action="store_true", help="rewrite <repo>#<n>-<slug> as <repo>#<n>--<slug> in PATHs")
     sl.add_argument("--dry-run", action="store_true", help="with --backfill: count, fetch nothing")
     ib = sub.add_parser("inbox")
