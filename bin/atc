@@ -1485,12 +1485,19 @@ def chosen_slug(s):
 
 
 def gh_issue(full, n):
-    """(title, state) of owner/repo#n, issue or PR; None if GitHub does not answer. ATC_GH overrides gh."""
-    gh = os.environ.get("ATC_GH", "gh")
+    """(title, state) of owner/repo#n, issue or PR; None if GitHub does not answer. Read with the
+    read-only gh-benfleis-ro beside this script (it sees the private repos too); ATC_GH names a
+    gh-like command (`ATC_GH api repos/.../issues/N`) instead, e.g. for tests."""
+    gh = os.environ.get("ATC_GH")
+    ro = Path(__file__).resolve().with_name("gh-benfleis-ro")
+    if gh:
+        cmd = [gh, "api", f"repos/{full}/issues/{n}"]
+    elif ro.exists():
+        cmd = [str(ro), "issue", full, str(n)]
+    else:
+        cmd = ["gh", "api", f"repos/{full}/issues/{n}"]
     try:
-        p = subprocess.run(
-            [gh, "api", f"repos/{full}/issues/{n}"], capture_output=True, text=True, check=False, timeout=60
-        )
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
         d = json.loads(p.stdout) if p.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         d = None
@@ -1857,7 +1864,7 @@ def cmd_slug(args):
     new = [k for k in keys if not reg.slug(k)]
     failed = derive(reg, keys)
     if failed:
-        sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (ATC_GH={os.environ.get('ATC_GH', 'gh')})")
+        sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (no such number, or no read access)")
     save_registry(reg, args, f"chore(tasks): slug {', '.join(reg.ref(k) for k in new)}")
     for k in keys:
         if args.json:
