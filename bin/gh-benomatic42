@@ -1,0 +1,42 @@
+#!/bin/sh
+# gh-benomatic42 — `gh` as the benomatic42 bot account, its token read from a file on each call.
+#
+#   gh-benomatic42 <gh args...>                    e.g. gh-benomatic42 pr list --repo benomatic42/duckdb-azure
+#   gh-benomatic42 auth git-credential             as git's credential helper (see GH-BENOMATIC42.md)
+#
+# Layout shared with gh-benfleis-ro (GH-BENFLEIS-RO.md "Naming"):
+# - token: $GH_BENOMATIC42_TOKEN_FILE, default ${XDG_STATE_HOME:-~/.local/state}/gh-benomatic42/token
+#   (secrets under ~/.local/state, not ~/.config, so configs copy freely; the old
+#   ~/.config/gh-benomatic42/token is still read, with a warning, until it is moved); one line, a regular file
+#   owned by the caller, mode 0600 (refused otherwise). Rotation = replace the file; no restarts.
+# - GH_TOKEN / GITHUB_TOKEN from the caller's environment are ignored, so a stale or a personal token in
+#   the environment can never be used by mistake.
+# - every call is logged to $ATC_STATE_DIR/gh-benomatic42.log (default /opt/workspace/state/atc):
+#   time, user, cwd, the gh subcommand (first two args) and the exit code; never the token or the rest
+#   of the arguments.
+# Unlike gh-benfleis-ro this is not a read-only guard: the bot may write where its token allows
+# (its forks, atc-tasks). The token's own scope is the limit.
+set -u
+name=gh-benomatic42
+f=${GH_BENOMATIC42_TOKEN_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/$name/token}
+old=$HOME/.config/$name/token
+if [ -z "${GH_BENOMATIC42_TOKEN_FILE:-}" ] && [ ! -e "$f" ] && [ -f "$old" ]; then
+  echo "$name: warning: token at the old place $old; move it: mkdir -p -m 700 ${f%/token} && mv $old $f" >&2
+  f=$old
+fi
+log=${ATC_STATE_DIR:-/opt/workspace/state/atc}/$name.log
+
+die() { echo "$name: $*" >&2; exit 2; }
+[ -f "$f" ] || die "no token file $f (one line, mode 600)"
+[ "$(stat -c %u "$f")" = "$(id -u)" ] || die "$f is not owned by $(id -un)"
+case $(stat -c %a "$f") in 600|400) ;; *) die "$f is readable by others (mode $(stat -c %a "$f")); chmod 600 it" ;; esac
+token=$(head -n1 "$f" | tr -d '[:space:]')
+[ -n "$token" ] || die "$f is empty"
+
+gh=$(command -v gh) || die "gh not on PATH"
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
+GH_TOKEN=$token "$gh" "$@"
+rc=$?
+{ printf '%s %s %s %s %s rc=%s\n' "$(date -u +%FT%TZ)" "$(id -un)" "$PWD" "${1:-}" "${2:-}" "$rc" >> "$log"; } 2>/dev/null
+exit $rc

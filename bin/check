@@ -1,0 +1,25 @@
+#!/bin/sh
+# Run before every fast-forward of main: ruff (lint and format) and every test in tests/.
+# The pre-commit hooks (README.md, "Development") also run
+# gitleaks and the file checks; this script is the part that needs no hook install.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+fail=0
+# The ruff the pre-commit hook pins (rules differ between versions), from uvx.
+rev=$(sed -n '/ruff-pre-commit/{n;s/.*rev: v//p;}' .pre-commit-config.yaml)
+ruff="uvx ruff@${rev:-latest}"
+
+echo "== ruff"
+if $ruff check -q . && $ruff format -q --check .; then echo "ok"; else fail=1; fi
+
+echo "== tests"
+for t in tests/test_*.py; do
+	if out=$(python3 "$t" 2>&1); then
+		echo "ok   $t"
+	else
+		echo "FAIL $t"
+		printf '%s\n' "$out" | tail -20
+		fail=1
+	fi
+done
+exit "$fail"

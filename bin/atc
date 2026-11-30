@@ -1,0 +1,2373 @@
+#!/usr/bin/env -S python3 -I
+"""Work queue over the $TASKS_DIR TODO files (format: SPEC.md in the atc repo).
+
+  atc ready [-p N] [--all]           prioritised items that nobody holds and nothing blocks
+  atc check                          report entries and refs that do not parse or resolve
+  atc claim REF --as NAME            claim an entry in atc/claims.log; refuses a ref held by another
+  atc release REF --as NAME          give the claim back
+  atc done REF WHY --as NAME         set `Status: done WHY`
+  atc drop REF WHY --as NAME         set `Status: dropped WHY`
+  atc block REF REF2... --as NAME    set `Status: blocked-by REF2; ...`
+  atc note TOPIC TITLE --as NAME     append a log entry to TOPIC/TODO.md; body from stdin
+  atc append REF [TEXT...] --as NAME add a dated line to the end of an entry; TEXT or stdin
+  atc create TOPIC --as NAME         start TOPIC/TODO.md
+  atc commit PATH... -m MSG --as NAME
+                                     commit these paths only, with an `Agent: NAME` trailer
+  atc log [--cursor NAME] [--now] [--wait | --follow] [--json | --brief]
+                                     events (commits) since the cursor, or from now on
+  atc topics [--json] [--follow]     topics in view order: pinned, normal, muted, hidden; by frecency
+  atc pin TOPIC [1d|3d|7d]           keep TOPIC on top until the end of that day (default 1d)
+  atc mute TOPIC 8h|1d|3d|7d         hide TOPIC for that long; a new question entry wakes it
+  atc hide TOPIC                     mute with no end
+  atc unpin|unmute TOPIC [--why TEXT]
+                                     clear the record; --why is shown by the view
+  atc attention [--json]             the pin, mute and hide records
+  atc archive TOPIC [--name NAME] --as NAME
+                                     move a finished topic to archive/NAME; asks for NAME at a terminal
+  atc unarchive NAME --as NAME       move it back
+  atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
+  atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
+  atc slug REF... [--link] [--json]  <repo>#<n>--<slug>, the one slug (atc/repos.tsv, atc/slugs.tsv);
+                                     a new one from the GitHub title, recorded (needs --as)
+  atc slug --fix [--open] [--link] PATH...|-
+                                     rewrite bare refs in files (in place, uncommitted) or stdin
+  atc slug --backfill [--dry-run] --as NAME
+                                     give every number the notes name a slug
+  atc slug --dashes PATH...|-        the one-time move of `<repo>#<n>-<slug>` to `<repo>#<n>--<slug>`
+  atc slug --check-links PATH...|-   exit 1 if a ref is not a link (text that syncs to GitHub)
+  atc agents [--json] [--all]        the agents: needs you, ready for review, working, idle, done
+  atc tell NAME TITLE [--request] --as NAME
+                                     a note to an agent (To: NAME); body from stdin
+  atc inbox NAME [--wait] [--pending] [--json]
+                                     messages to NAME: To: NAME notes, @NAME: appends
+
+note, append, tell and commit refuse text that adds a bare `<repo>#<n>` ref (a repo named in
+atc/repos.tsv or atc/slugs.tsv) and print the slugged ref; --allow-bare overrides. Every command that writes the
+task notes also commits what it wrote; pin, mute and hide write
+$ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
+the entry heading; a unique prefix of the title is enough. `tasks` is the tool's old name and
+still runs it.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import textwrap
+import time
+import zoneinfo
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
+CLAIMS = ROOT / "atc" / "claims.log"
+ARCHIVE = ROOT / "archive"
+STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
+ATTENTION = STATE_DIR / "attention.json"
+POLL_SECONDS = 2
+BRIEF_WIDTH = 100
+HUMAN = "me"
+GIT_TRIES = 5
+HALF_LIFE_DAYS, WINDOW_DAYS = 3, 14
+WEIGHT_OWNER, WEIGHT_AGENT, WEIGHT_COMMIT = 3, 1, 0.5
+PIN_DAYS = {"1d": 1, "3d": 3, "7d": 7}
+MUTE_HOURS = {"8h": 8, "1d": 24, "3d": 72, "7d": 168}
+WOKEN_HOURS = 24
+BANDS = ("pinned", "normal", "muted", "hidden")
+WIDTH = 79  # prose in the task notes; code, tables and long unbreakable tokens are exempt
+
+HEADING = re.compile(r"^## (\d{4}-\d{2}(?:-\d{2})?|undated): (.+?)\s*$")
+PRIO = re.compile(r"^\*\*P(\d)\*\*")
+PRIO_ITEM = re.compile(r"^- (\d{4}-\d{2}(?:-\d{2})?|undated) (.+?)(?: -- |$)")
+STATUS = re.compile(r"^Status: (open|blocked-by|done|dropped)\b\s*(.*)$")
+REF = re.compile(r"^([\w.-]+)/(\d{4}-\d{2}(?:-\d{2})?|undated): (.+)$")
+NAME = re.compile(r"^[\w.-]+$")
+FIELD = re.compile(r"^([A-Z][a-z]+): (.*\S)\s*$")
+EVENT = re.compile(r"^chore\(tasks\): (claim|release|done|drop|block|note|append|create|archive|unarchive) (.+)$")
+ARCHIVED_FROM = re.compile(r"^Archived-from: ([\w.-]+)\s*$")
+ARCHIVE_NAME = re.compile(r"^\d{4}-\d{2}-\d{2} - [^/?]+ - [^/]+$")
+
+
+class Entry:
+    def __init__(self, topic, date, title, line):
+        self.topic, self.date, self.title, self.line = topic, date, title, line
+        self.status, self.arg, self.status_line = None, "", None
+        self.fields = {}  # `Key: value` lines right after Status, e.g. kind -> question
+        self.archived = False
+
+    @property
+    def ref(self):
+        return f"{self.topic}/{self.date}: {self.title}"
+
+    def closed(self):
+        return self.archived or self.status in ("done", "dropped")
+
+    def blockers(self):
+        return [r.strip() for r in self.arg.split(";") if r.strip()] if self.status == "blocked-by" else []
+
+
+def parse(path):
+    """Entries, priority items and the `Archived-from:` topic (None for a live TODO)."""
+    topic = path.parent.name
+    entries, prios, archived_from = [], [], None
+    level, in_log, cur, in_fields = None, False, None, False
+    for n, raw in enumerate(path.read_text().splitlines(), 1):
+        line = raw.rstrip()
+        if line == "---":
+            in_log = True
+            continue
+        if not in_log:
+            if m := PRIO.match(line):
+                level = int(m[1])
+            elif m := ARCHIVED_FROM.match(line):
+                archived_from = m[1]
+            elif line.startswith("**"):
+                level = None
+            elif level is not None and (m := PRIO_ITEM.match(line)):
+                prios.append((level, m[1], m[2], n))
+            continue
+        if m := HEADING.match(line):
+            cur = Entry(topic, m[1], m[2], n)
+            entries.append(cur)
+            in_fields = False
+        elif cur and cur.status is None and line:
+            if m := STATUS.match(line):
+                cur.status, cur.arg, cur.status_line = m[1], m[2], n
+                in_fields = True
+            cur.status = cur.status or "missing"
+        elif cur and in_fields:
+            if m := FIELD.match(line):
+                cur.fields[m[1].lower()] = m[2]
+            else:
+                in_fields = False
+    return entries, prios, archived_from
+
+
+def load():
+    """Live entries and priorities, plus archived entries under their old topic name, all closed."""
+    entries, prios = [], []
+    for path in sorted(ROOT.glob("*/TODO.md")):
+        e, p, _ = parse(path)
+        entries += e
+        prios += [(path.parent.name, *x) for x in p]
+    for path in sorted(ARCHIVE.glob("*/TODO.md")):
+        e, _, frm = parse(path)
+        for x in e:
+            x.topic, x.archived = frm or x.topic, True
+        entries += e
+    return entries, prios
+
+
+def resolve(ref, entries):
+    """The entry REF names; a ref in the old single-dash form (`uc#174-x`) also finds the entry
+    whose title --dashes rewrote (`uc#174--x`)."""
+    e, err = resolve_as_is(ref, entries)
+    if err and (new := dashed(ref)) != ref:
+        e2, err2 = resolve_as_is(new, entries)
+        if not err2:
+            return e2, None
+    return e, err
+
+
+def resolve_as_is(ref, entries):
+    m = REF.match(ref.strip())
+    if not m:
+        return None, f"not a ref: {ref!r}"
+    topic, date, title = m[1], m[2], m[3].lower()
+    hits = [e for e in entries if e.topic == topic and e.date == date and e.title.lower().startswith(title)]
+    exact = [e for e in hits if e.title.lower() == title]
+    hits = exact or hits
+    hits = [e for e in hits if not e.archived] or hits
+    if len(hits) != 1:
+        return None, f"{len(hits)} entries match {ref!r}"
+    return hits[0], None
+
+
+def must_resolve(ref, entries):
+    e, err = resolve(ref, entries)
+    if err:
+        sys.exit(f"atc: {err}")
+    return e
+
+
+STOP = {"the", "and", "for", "not", "with", "from", "into", "are", "has", "its", "all", "one"}
+
+
+def words(s):
+    return {w.rstrip("s") for w in re.findall(r"[a-z0-9_.#]+", s.lower()) if len(w) >= 3 and w not in STOP}
+
+
+def match_prio(topic, date, text, entries):
+    """Priority lines name entries loosely, so pick the same-dated entry sharing most words."""
+    cands = [e for e in entries if e.topic == topic and e.date == date]
+    scored = sorted(((len(words(text) & words(e.title)), e) for e in cands), key=lambda x: -x[0])
+    return scored[0][1] if scored and scored[0][0] > 0 else None
+
+
+def read_claims():
+    held = {}
+    if CLAIMS.exists():
+        for line in CLAIMS.read_text().splitlines():
+            parts = line.split(" ", 3)
+            if len(parts) == 4 and parts[2] in ("claim", "release"):
+                ts, agent, op, ref = parts
+                ref = dashed(ref)
+                if op == "claim":
+                    held[ref] = (agent, ts)
+                else:
+                    held.pop(ref, None)
+    return held
+
+
+def state(e, entries, held):
+    if e.closed():
+        return e.status, ""
+    if e.ref in held:
+        agent, ts = held[e.ref]
+        return "claimed", f"by {agent} since {ts}"
+    open_blockers = []
+    for r in e.blockers():
+        b, _ = resolve(r, entries)
+        if b is None or not b.closed():
+            open_blockers.append(r)
+    if open_blockers:
+        return "blocked", "<- " + "; ".join(open_blockers)
+    return "ready", ""
+
+
+def cmd_ready(args):
+    entries, prios = load()
+    held = read_claims()
+    seen = set()
+    for topic, level, date, text, _ in sorted(prios, key=lambda p: (p[1], p[0])):
+        if level > args.p:
+            continue
+        e = match_prio(topic, date, text, entries)
+        if e and e.ref in seen:
+            continue
+        seen.add(e and e.ref)
+        if e is None:
+            if args.all:
+                print(f"P{level}  {topic:<10} {'?':<8} {date} {text}  (no matching entry)")
+            continue
+        st, why = state(e, entries, held)
+        if args.all or st == "ready":
+            print(f"P{level}  {topic:<10} {st:<8} {e.date}: {e.title}  {why}".rstrip())
+
+
+def agent_name(args):
+    name = args.as_ or os.environ.get("TASKS_AGENT")
+    if not name or " " in name:
+        sys.exit("atc: give your agent name (no spaces) with --as or TASKS_AGENT")
+    return name
+
+
+# --- git ---------------------------------------------------------------------------------------
+
+
+def git(*args, check=True):
+    """Run git in ROOT; retry while another process holds the index lock."""
+    for n in range(GIT_TRIES):
+        p = subprocess.run(["git", "-C", str(ROOT), *args], check=False, capture_output=True, text=True)
+        if p.returncode == 0 or "index.lock" not in p.stderr:
+            break
+        time.sleep(0.2 * (n + 1))
+    if check and p.returncode:
+        sys.exit(f"atc: git failed:\n{(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def require_repo():
+    if git("rev-parse", "--is-inside-work-tree", check=False).returncode:
+        sys.exit(f"atc: {ROOT} is not a git work tree")
+
+
+def repo_path(p):
+    """A path is absolute or relative to ROOT, and must name something inside ROOT, not ROOT itself."""
+    root = ROOT.resolve()
+    full = root / p
+    # Resolve the parent only: a symlink named last is the thing to commit, not what it points to.
+    full = full.resolve() if full.name in ("", ".", "..") else full.parent.resolve() / full.name
+    if p.startswith("-") or full == root or root not in full.parents:
+        sys.exit(f"atc: refusing {p!r}: name files or dirs inside {ROOT}, not the whole tree")
+    return str(full.relative_to(root))
+
+
+def commit(paths, msg, agent):
+    """Commit only these paths, so other agents' half-written files stay out of the commit."""
+    rel = [repo_path(str(p)) for p in paths]
+    for r in rel:
+        # `add` refuses a path that is gone from both the index and the tree (a `git mv`ed topic);
+        # its removal is staged already.
+        if os.path.lexists(ROOT / r) or git("--literal-pathspecs", "ls-files", "--", r).stdout:
+            git("--literal-pathspecs", "add", "--", r)
+        if git("--literal-pathspecs", "diff", "--cached", "--quiet", "--", r, check=False).returncode == 0:
+            sys.exit(f"atc: nothing to commit in {r}")
+    p = git("--literal-pathspecs", "commit", "-q", "-m", msg, "--trailer", f"Agent: {agent}", "--", *rel, check=False)
+    if p.returncode:
+        sys.exit(f"atc: commit failed:\n{(p.stdout + p.stderr).strip()}")
+    print(f"{git('rev-parse', '--short', 'HEAD').stdout.strip()} {msg.splitlines()[0]}")
+
+
+def replace_checked(path, text, before):
+    """Write text over path (tmp + rename), unless path changed since `before` was taken."""
+    tmp = path.with_name(f".{path.name}.atc-{os.getpid()}")
+    tmp.write_text(text)
+    os.chmod(tmp, before.st_mode & 0o7777)
+    now = path.stat()
+    if (now.st_mtime_ns, now.st_size) != (before.st_mtime_ns, before.st_size):
+        tmp.unlink()
+        sys.exit(f"atc: {path} changed while atc was editing it; run again")
+    os.replace(tmp, path)
+
+
+# --- commands that write -----------------------------------------------------------------------
+
+
+def now():
+    """UTC, to the second. ATC_NOW=<YYYY-MM-DDTHH:MM:SSZ> fixes it, for tests."""
+    fixed = os.environ.get("ATC_NOW")
+    return parse_ts(fixed) if fixed else datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fmt_ts(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        sys.exit(f"atc: not a UTC time: {s!r}")
+
+
+def now_utc():
+    return fmt_ts(now())
+
+
+def local_zone():
+    """$ATC_TZ, else the system zone (the sandbox runs in UTC, so ATC_TZ names the owner's day)."""
+    name = os.environ.get("ATC_TZ")
+    if not name:
+        return datetime.now().astimezone().tzinfo
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        sys.exit(f"atc: unknown ATC_TZ {name!r}")
+
+
+def cmd_claim(args, op):
+    agent = agent_name(args)
+    require_repo()
+    entries, _ = load()
+    e = must_resolve(args.ref, entries)
+    CLAIMS.parent.mkdir(exist_ok=True)
+    with open(CLAIMS, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        holder = read_claims().get(e.ref)
+        if op == "claim" and holder and holder[0] != agent:
+            sys.exit(f"atc: held by {holder[0]} since {holder[1]}")
+        if op == "release" and (not holder or holder[0] != agent):
+            sys.exit(f"atc: {agent} does not hold {e.ref}")
+        if op == "claim" and e.closed():
+            sys.exit(f"atc: entry is {e.status}")
+        f.write(f"{now_utc()} {agent} {op} {e.ref}\n")
+        f.flush()
+        commit([CLAIMS], f"chore(tasks): {op} {e.ref}", agent)
+
+
+def cmd_status(args):
+    agent = agent_name(args)
+    require_repo()
+    entries, _ = load()
+    e = must_resolve(args.ref, entries)
+    if e.closed():
+        sys.exit(f"atc: entry is already {e.status}")
+    if args.cmd == "block":
+        blockers = [must_resolve(r, entries) for r in args.blockers]
+        if e in blockers:
+            sys.exit("atc: an entry cannot block itself")
+        status, kind = "blocked-by " + "; ".join(b.ref for b in blockers), "block"
+    else:
+        status = ("done " if args.cmd == "done" else "dropped ") + " ".join(args.why)
+        kind = args.cmd
+    path = ROOT / e.topic / "TODO.md"
+    before = path.stat()
+    fresh = next((x for x in parse(path)[0] if x.date == e.date and x.title == e.title), None)
+    if fresh is None or fresh.status_line is None:
+        sys.exit(f"atc: {e.ref} has no `Status:` line; see `atc check`")
+    lines = path.read_text().splitlines(keepends=True)
+    lines[fresh.status_line - 1] = f"Status: {status}\n"
+    replace_checked(path, "".join(lines), before)
+    if kind == "block" or e.ref not in read_claims():
+        commit([path], f"chore(tasks): {kind} {e.ref}", agent)
+        return
+    # A closed entry keeps no holder; the release goes into the same commit.
+    with open(CLAIMS, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(f"{now_utc()} {agent} release {e.ref}\n")
+        f.flush()
+        commit([path, CLAIMS], f"chore(tasks): {kind} {e.ref}", agent)
+
+
+LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)])(\s+(?:\[[ xX\d]+\]\s+)?)")
+FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def wrap_text(text, width=WIDTH):
+    """Prose and list items wrapped at `width` (list items with a hanging indent); fenced or
+    indented code, tables, headings and blank lines kept as written. Lines of one paragraph are
+    joined first, so text hard-wrapped at another width comes out even."""
+    out, para, fence = [], None, False
+
+    def flush():
+        nonlocal para
+        if para:
+            lead, hang, words = para
+            out.extend(
+                textwrap.wrap(
+                    words,
+                    width,
+                    initial_indent=lead,
+                    subsequent_indent=hang,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                or [lead.rstrip()]
+            )
+        para = None
+
+    for line in text.splitlines():
+        line = line.rstrip()
+        if fence or FENCE.match(line):
+            flush()
+            out.append(line)
+            if FENCE.match(line):
+                fence = not fence
+        elif not line.strip():
+            flush()
+            out.append("")
+        elif (
+            (line.startswith(("    ", "\t")) and para is None)
+            or line.lstrip().startswith("|")
+            or re.match(r"^#{1,6}\s", line)
+        ):
+            flush()
+            out.append(line)
+        elif m := LIST_ITEM.match(line):
+            flush()
+            lead = line[: m.end()]
+            para = (lead, " " * len(lead), line[m.end() :].strip())
+        elif para:
+            para = (para[0], para[1], para[2] + " " + line.strip())
+        else:
+            para = ("", "", line.strip())
+    flush()
+    return "\n".join(out)
+
+
+def cmd_note(args):
+    agent = agent_name(args)
+    require_repo()
+    title = args.title.strip()
+    if not NAME.match(args.topic) or not title or "\n" in title:
+        sys.exit("atc: give a topic name and a one-line title")
+    not_reserved(args.topic)
+    m = STATUS.match(f"Status: {args.status}")
+    if not m:
+        sys.exit(f"atc: not a status: {args.status!r}")
+    if m[1] == "blocked-by":
+        entries, _ = load()
+        for r in m[2].split(";"):
+            must_resolve(r, entries)
+    path = ROOT / args.topic / "TODO.md"
+    if not path.exists():
+        sys.exit(f"atc: no {path}; start it with `atc create {args.topic}`")
+    before = path.stat()
+    text = path.read_text()
+    if "---" not in (line.rstrip() for line in text.splitlines()):
+        sys.exit(f"atc: {path} has no `---` line before its log")
+    date = datetime.now().date().isoformat()
+    if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
+        sys.exit(f"atc: {args.topic}/{date}: {title} exists")
+    body = "" if sys.stdin.isatty() else wrap_text(sys.stdin.read().strip())
+    refuse_bare(f"{title}\n{body}", "note", args)
+    fields = "".join(f"{k}: {v}\n" for k, v in getattr(args, "fields", []))
+    entry = f"## {date}: {title}\n\nStatus: {args.status}\n{fields}" + (f"\n{body}\n" if body else "")
+    replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
+    commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
+
+
+def cmd_append(args):
+    """One dated line at the end of the entry's body: `- YYYY-MM-DD HH:MMZ TEXT`. Open or closed."""
+    agent = agent_name(args)
+    require_repo()
+    text = " ".join(args.text).strip() if args.text else ("" if sys.stdin.isatty() else sys.stdin.read().strip())
+    if not text:
+        sys.exit("atc: give the text as arguments or on stdin")
+    refuse_bare(text, "append", args)
+    entries, _ = load()
+    e = must_resolve(args.ref, entries)
+    if e.archived:
+        sys.exit(f"atc: {e.ref} is archived")
+    path = ROOT / e.topic / "TODO.md"
+    before = path.stat()
+    lines = path.read_text().splitlines(keepends=True)
+    fresh = next((x for x in parse(path)[0] if x.date == e.date and x.title == e.title), None)
+    if fresh is None:
+        sys.exit(f"atc: {e.ref} changed under atc; run again")
+    # The entry runs to the next `## ` heading after `---`, or to the end of the file.
+    end = next((i for i in range(fresh.line, len(lines)) if HEADING.match(lines[i].rstrip())), len(lines))
+    while end > fresh.line and not lines[end - 1].strip():
+        end -= 1
+    stamp = now().strftime("%Y-%m-%d %H:%MZ")
+    # `- <stamp> ` then the text, wrapped so its lines hang under the text.
+    first, *rest = wrap_text(f"- {stamp} {text}").splitlines()
+    first = first[len(f"- {stamp} ") :]
+    rest = [r.removeprefix("  ") for r in rest]
+    new = [f"- {stamp} {first}\n", *(f"  {r}\n" if r.strip() else "\n" for r in rest)]
+    prev = lines[end - 1] if end else ""
+    if not prev.endswith("\n"):
+        lines[end - 1] = prev + "\n"
+    # A blank line before the first appended line, none between appended lines.
+    if not (prev.startswith("- ") and re.match(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z ", prev)):
+        new.insert(0, "\n")
+    tail = lines[end:]
+    if tail and tail[0].strip():
+        new.append("\n")
+    replace_checked(path, "".join(lines[:end] + new + tail), before)
+    commit([path], f"chore(tasks): append {e.ref}", agent)
+
+
+def cmd_create(args):
+    agent = agent_name(args)
+    require_repo()
+    if not NAME.match(args.topic):
+        sys.exit(f"atc: not a topic name: {args.topic!r}")
+    not_reserved(args.topic)
+    path = ROOT / args.topic / "TODO.md"
+    if path.exists():
+        sys.exit(f"atc: {path} exists")
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"# {args.topic} TODO\n\n---\n\n## Log\n")
+    commit([path], f"chore(tasks): create {args.topic}", agent)
+
+
+def cmd_commit(args):
+    agent = agent_name(args)
+    require_repo()
+    if not args.allow_bare:
+        _, probs = changed_problems([repo_path(p) for p in args.paths])
+        if probs:
+            sys.exit(
+                "atc: refs must be `<repo>#<n>--<slug>` (AGENTS.md); in the added lines:\n"
+                + "\n".join(probs)
+                + "\nFix them (`atc slug --fix PATH` rewrites a file), or pass --allow-bare."
+            )
+    commit(args.paths, args.m, agent)
+
+
+# --- archive -------------------------------------------------------------------------------------
+
+
+def not_reserved(topic):
+    if topic == ARCHIVE.name:
+        sys.exit(f"atc: `{ARCHIVE.name}` is reserved for archived topics")
+
+
+def must_be_committed(rel):
+    """Refuse to move a dir with edits or stray files: the move would commit them, or leave them behind."""
+    out = git("--literal-pathspecs", "status", "--porcelain", "--", rel).stdout
+    if out.strip():
+        sys.exit(f"atc: {rel} has uncommitted changes; commit or remove them first:\n{out.rstrip()}")
+
+
+def archive_name(args, topic):
+    """`<date> - <domain> - <title>`: from --name, else asked for at a terminal with the blanks to fill."""
+    name = args.name
+    if name is None:
+        if not sys.stdin.isatty():
+            sys.exit("atc: give --name '<date> - <domain> - <title>' (no terminal to ask on)")
+        default = f"{datetime.now().date().isoformat()} - ? - {topic}"
+        try:
+            import readline
+
+            readline.set_startup_hook(lambda: readline.insert_text(default))
+            try:
+                name = input("archive as: ")
+            finally:
+                readline.set_startup_hook()
+        except ImportError:
+            name = input(f"archive as [{default}]: ") or default
+    name = name.strip()
+    if not ARCHIVE_NAME.match(name) or name.startswith("."):
+        sys.exit(f"atc: not an archive name: {name!r}; use '<date> - <domain> - <title>'")
+    return name
+
+
+def move_topic(src, dest, text, msg, agent):
+    """Write the TODO head, `git mv` the topic dir, and commit both sides."""
+    path = src / "TODO.md"
+    replace_checked(path, text, path.stat())
+    dest.parent.mkdir(exist_ok=True)
+    git("mv", "--", repo_path(str(src)), repo_path(str(dest)))
+    commit([dest, src], msg, agent)
+
+
+def cmd_archive(args):
+    agent = agent_name(args)
+    require_repo()
+    topic = must_topic(args.topic)
+    entries, _ = load()
+    held = read_claims()
+    busy = [e.ref for e in entries if e.topic == topic and not e.archived and (not e.closed() or e.ref in held)]
+    if busy:
+        sys.exit(f"atc: {topic} still has open, blocked or claimed entries:\n  " + "\n  ".join(busy))
+    must_be_committed(topic)
+    name = archive_name(args, topic)
+    dest = ARCHIVE / name
+    if dest.exists():
+        sys.exit(f"atc: {dest} exists")
+    lines = (ROOT / topic / "TODO.md").read_text().splitlines(keepends=True)
+    split = next((i for i, line in enumerate(lines) if line.rstrip() == "---"), None)
+    if split is None:
+        sys.exit(f"atc: {topic}/TODO.md has no `---` line before its log")
+    lines.insert(split, f"Archived-from: {topic}\n\n")
+    move_topic(ROOT / topic, dest, "".join(lines), f"chore(tasks): archive {topic}", agent)
+
+
+def cmd_unarchive(args):
+    agent = agent_name(args)
+    require_repo()
+    src = ARCHIVE / args.name
+    if "/" in args.name or not (src / "TODO.md").exists():
+        sys.exit(f"atc: no {ARCHIVE.name}/{args.name}/TODO.md")
+    lines = (src / "TODO.md").read_text().splitlines(keepends=True)
+    at = next((i for i, line in enumerate(lines) if ARCHIVED_FROM.match(line.rstrip())), None)
+    if at is None:
+        sys.exit(f"atc: {src / 'TODO.md'} has no `Archived-from:` line")
+    topic = ARCHIVED_FROM.match(lines[at].rstrip())[1]
+    if (ROOT / topic).exists():
+        sys.exit(f"atc: {ROOT / topic} exists")
+    must_be_committed(repo_path(str(src)))
+    del lines[at]
+    if at < len(lines) and at > 0 and not lines[at].strip() and not lines[at - 1].strip():
+        del lines[at]
+    move_topic(src, ROOT / topic, "".join(lines), f"chore(tasks): unarchive {topic}", agent)
+
+
+# --- events ------------------------------------------------------------------------------------
+
+
+def head():
+    return git("rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).stdout.strip() or None
+
+
+def events(since, until, after=None):
+    """Commits in since..until, oldest first; since=None means all of history, `after` a datetime floor."""
+    if until is None or since == until:
+        return []
+    fmt = "%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Agent,valueonly,separator=%x2C)%x1f"
+    rng = f"{since}..{until}" if since else until
+    floor = [f"--since={int(after.timestamp())}"] if after else []
+    out = git("-c", "core.quotePath=false", "log", "--reverse", "--name-only", f"--format={fmt}", *floor, rng).stdout
+    evs = []
+    for rec in out.split("\x1e")[1:]:
+        sha, at, subject, agent, files = rec.split("\x1f")
+        m = EVENT.match(subject)
+        t = datetime.fromtimestamp(int(at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        evs.append(
+            {
+                "time": t,
+                "agent": agent.strip() or HUMAN,
+                "kind": m[1] if m else "commit",
+                "ref": dashed(m[2]) if m else subject,
+                "files": [f for f in files.splitlines() if f],
+                "sha": sha,
+            }
+        )
+    return evs
+
+
+def cursor_path(name):
+    if not NAME.match(name):
+        sys.exit(f"atc: not a cursor name: {name!r}")
+    cur = STATE_DIR / "cursors" / name
+    if not cur.exists():
+        # Cursors lived under $XDG_STATE_HOME/atc/ before state moved to state/atc/. Carry one over
+        # once, so the consumer neither repeats nor skips events.
+        state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+        old = Path(state_home) / "atc" / name
+        if old.is_file():
+            save_cursor(cur, old.read_text().strip())
+    return cur
+
+
+def brief(ev):
+    """One line of at most BRIEF_WIDTH columns: local time, agent, kind, then the cut subject."""
+    t = parse_ts(ev["time"]).astimezone()
+    when = t.strftime("%Y-%m-%d %H:%M")
+    agent = ev["agent"] if len(ev["agent"]) <= 12 else ev["agent"][:11] + "…"
+    line = f"{when} {agent:<12} {ev['kind']:<7} {ev['ref']}"
+    return line if len(line) <= BRIEF_WIDTH else line[: BRIEF_WIDTH - 1] + "…"
+
+
+def show(evs, args):
+    for ev in evs:
+        if args.json:
+            print(json.dumps(ev))
+        elif args.brief:
+            print(brief(ev))
+        else:
+            files = f"  [{', '.join(ev['files'])}]" if ev["kind"] == "commit" else ""
+            print(f"{ev['time']}  {ev['agent']}  {ev['kind']}  {ev['ref']}{files}")
+    sys.stdout.flush()
+
+
+def save_cursor(cur, sha):
+    cur.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cur.with_name(f".{cur.name}.{os.getpid()}")
+    tmp.write_text(sha + "\n")
+    os.replace(tmp, cur)
+
+
+def cmd_log(args):
+    require_repo()
+    cur = cursor_path(args.cursor) if args.cursor else None
+    since = cur.read_text().strip() if cur and cur.exists() else None
+    if since and git("cat-file", "-e", f"{since}^{{commit}}", check=False).returncode:
+        print(f"atc: cursor {args.cursor} names an unknown commit; showing all", file=sys.stderr)
+        since = None
+    if args.now or (cur is None and (args.wait or args.follow)):
+        since = head()
+        if cur and since:
+            save_cursor(cur, since)
+    blocking = args.wait or args.follow
+    try:
+        while True:
+            top = head()
+            evs = events(since, top) if top != since else []
+            show(evs, args)
+            if evs:
+                since = top
+                if cur:
+                    save_cursor(cur, since)
+            if not blocking or (evs and not args.follow):
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+# --- attention and topic order --------------------------------------------------------------------
+
+
+def topics():
+    return sorted(p.parent.name for p in ROOT.glob("*/TODO.md"))
+
+
+def must_topic(name):
+    if not NAME.match(name) or not (ROOT / name / "TODO.md").exists():
+        sys.exit(f"atc: no topic {name!r} in {ROOT}")
+    return name
+
+
+def expired(rec, t):
+    return rec.get("until") is not None and parse_ts(rec["until"]) <= t
+
+
+def read_attention():
+    """The live records: expired pins and mutes, and stale wake-ups, read as absent."""
+    try:
+        data = json.loads(ATTENTION.read_text())
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"atc: cannot read {ATTENTION}: {e}")
+    t = now()
+    recs = {k: v for k, v in (data.get("topics") or {}).items() if not expired(v, t)}
+    woken = {k: v for k, v in (data.get("woken") or {}).items() if parse_ts(v["at"]) + timedelta(hours=WOKEN_HOURS) > t}
+    return {"version": 1, "topics": recs, "woken": woken}
+
+
+def edit_attention(change):
+    """Read, change and write the file under a lock, so parallel writers keep each other's records."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(ATTENTION.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_attention()
+        change(data)
+        tmp = ATTENTION.with_name(f".{ATTENTION.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp, ATTENTION)
+
+
+def by_name(args):
+    return args.as_ or os.environ.get("TASKS_AGENT") or HUMAN
+
+
+def cmd_attention_set(args):
+    topic = must_topic(args.topic)
+    t = now()
+    if args.cmd == "pin":
+        days = PIN_DAYS.get(args.span or "1d")
+        if days is None:
+            sys.exit(f"atc: pin takes {', '.join(PIN_DAYS)}, not {args.span!r}")
+        # Calendar days, today being day 1: the pin ends at local midnight after `days` days.
+        local = t.astimezone(local_zone())
+        until = datetime.combine(local.date() + timedelta(days=days), datetime.min.time(), tzinfo=local.tzinfo)
+        rec = {"set": "pin", "until": fmt_ts(until)}
+    elif args.cmd == "mute":
+        hours = MUTE_HOURS.get(args.span)
+        if hours is None:
+            sys.exit(f"atc: mute takes {', '.join(MUTE_HOURS)}, not {args.span!r}")
+        rec = {"set": "mute", "until": fmt_ts(t + timedelta(hours=hours))}
+    else:
+        rec = {"set": "mute", "until": None}
+    rec.update(at=fmt_ts(t), by=by_name(args))
+
+    def change(data):
+        data["topics"][topic] = rec
+
+    edit_attention(change)
+    print(f"{topic}  {args.cmd}  until {rec['until'] or '-'}")
+
+
+def cmd_attention_clear(args):
+    topic = must_topic(args.topic)
+    want = "pin" if args.cmd == "unpin" else "mute"
+
+    def change(data):
+        rec = data["topics"].get(topic)
+        if not rec or rec["set"] != want:
+            sys.exit(f"atc: {topic} is not {'pinned' if want == 'pin' else 'muted'}")
+        del data["topics"][topic]
+        if args.cmd == "unmute" and args.why:
+            data["woken"][topic] = {"at": now_utc(), "by": by_name(args), "why": args.why}
+
+    edit_attention(change)
+
+
+def cmd_attention(args):
+    data = read_attention()
+    if args.json:
+        print(json.dumps(data))
+        return
+    for topic, rec in sorted(data["topics"].items()):
+        kind = rec["set"] if rec["until"] or rec["set"] == "pin" else "hide"
+        print(f"{topic:<16} {kind:<5} until {rec['until'] or '-':<20}  by {rec['by']} at {rec['at']}")
+    for topic, w in sorted(data["woken"].items()):
+        print(f"{topic:<16} woken by {w['by']} at {w['at']}: {w['why']}")
+
+
+def event_topics(ev, known):
+    """The topics an event belongs to: by its ref, or for plain commits by the files it touched."""
+    if ev["kind"] in ("create", "archive", "unarchive"):
+        return {ev["ref"]} & known
+    if ev["kind"] != "commit":
+        m = REF.match(ev["ref"])
+        return {m[1]} & known if m else set()
+    return {f.split("/", 1)[0] for f in ev["files"]} & known
+
+
+def scores(known, t):
+    """Frecency: owner events weigh 3, agent tool events 1, agent commits 0.5; halved every 3 days."""
+    score = dict.fromkeys(known, 0.0)
+    for ev in events(None, head(), after=t - timedelta(days=WINDOW_DAYS)):
+        age = max(0.0, (t - parse_ts(ev["time"])).total_seconds() / 86400)
+        if ev["agent"] == HUMAN:
+            w = WEIGHT_OWNER
+        elif ev["kind"] == "commit":
+            w = WEIGHT_COMMIT
+        else:
+            w = WEIGHT_AGENT
+        for topic in event_topics(ev, known):
+            score[topic] += w * 2 ** (-age / HALF_LIFE_DAYS)
+    return score
+
+
+def first_committed(e):
+    """When the entry's heading first reached the repo; None if it is not committed yet."""
+    out = git("log", "--reverse", "--format=%ct", "-S", f"## {e.date}: {e.title}", "--", f"{e.topic}/TODO.md").stdout
+    return datetime.fromtimestamp(int(out.split()[0]), timezone.utc) if out.split() else None
+
+
+def question_since(topic, entries, at):
+    """Ref of an open `Kind: question` entry first committed after `at`: the one thing that wakes a mute."""
+    for e in entries:
+        if e.topic == topic and e.status == "open" and e.fields.get("kind") == "question":
+            first = first_committed(e)
+            if first is None or first > at:
+                return e.ref
+    return None
+
+
+def topic_rows():
+    t = now()
+    known = set(topics())
+    entries, _ = load()
+    att = read_attention()
+    score = scores(known, t)
+    rows = []
+    for name in sorted(known):
+        rec = att["topics"].get(name)
+        band, until, woken = "normal", None, None
+        if rec and rec["set"] == "pin":
+            band, until = "pinned", rec["until"]
+        elif rec:
+            band, until = ("muted", rec["until"]) if rec["until"] else ("hidden", None)
+            if q := question_since(name, entries, parse_ts(rec["at"])):
+                band, until, woken = "normal", None, {"by": "question", "why": q}
+        if woken is None and (w := att["woken"].get(name)):
+            woken = {"by": w["by"], "why": w["why"]}
+        rows.append({"topic": name, "band": band, "score": round(score[name], 3), "until": until, "woken": woken})
+    rows.sort(key=lambda r: (BANDS.index(r["band"]), -r["score"], r["topic"]))
+    return rows
+
+
+def cmd_topics(args):
+    require_repo()
+    last = None
+    try:
+        while True:
+            rows = topic_rows()
+            if args.json:
+                out = "\n".join(json.dumps(r) for r in rows)
+            else:
+                out = "\n".join(
+                    f"{r['band']:<7} {r['score']:>7.2f}  {r['topic']:<16} {r['until'] or '':<20}"
+                    + (f"  woken by {r['woken']['by']}: {r['woken']['why']}" if r["woken"] else "")
+                    for r in rows
+                )
+            if out != last:
+                # In --follow, a blank line separates one full list from the next.
+                print(("\n" if last is not None else "") + out)
+                sys.stdout.flush()
+                last = out
+            if not args.follow:
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def cmd_check(_):
+    entries, prios = load()
+    bad = 0
+
+    def report(msg):
+        nonlocal bad
+        bad += 1
+        print(msg)
+
+    for e in entries:
+        where = f"{e.topic}/TODO.md:{e.line}"
+        if e.status in (None, "missing"):
+            report(f"{where}: no `Status:` line under '{e.title}'")
+        for r in e.blockers():
+            if resolve(r, entries)[1]:
+                report(f"{where}: blocked-by does not resolve: {r}")
+    for topic, level, date, text, n in prios:
+        if match_prio(topic, date, text, entries) is None:
+            report(f"{topic}/TODO.md:{n}: P{level} item matches no entry: {date} {text}")
+    for ref in read_claims():
+        if resolve(ref, entries)[1]:
+            report(f"atc/claims.log: held ref no longer resolves: {ref}")
+    for path in sorted(ARCHIVE.glob("*/TODO.md")):
+        if parse(path)[2] is None:
+            report(f"{path.relative_to(ROOT)}: no `Archived-from:` line above `---`")
+    # Style: reported, not counted (the older text predates the rules).
+    for path in sorted(ROOT.glob("*/TODO.md")):
+        long = long_lines(path.read_text())
+        if long:
+            print(f"style: {path.relative_to(ROOT)}: {len(long)} lines over {WIDTH} columns (first at line {long[0]})")
+    for e in entries:
+        if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
+            print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
+    # Refs in lines not committed yet (old text predates the rule): reported, not counted.
+    if (ROOT / ".git").exists():
+        for line in changed_problems()[1]:
+            print(f"style: {line}")
+    # Box health: every agent's skills resolve (config/agents/bin/check-skills; silent when ok).
+    skills = Path(__file__).resolve().parents[2] / "agents" / "bin" / "check-skills"
+    if skills.exists():
+        p = subprocess.run([str(skills), "-q"], capture_output=True, text=True, check=False)
+        out = (p.stdout + p.stderr).splitlines()
+        for line in out:
+            report(line)
+        if p.returncode and not out:
+            report(f"check-skills: exit {p.returncode}")
+    sys.exit(1 if bad else 0)
+
+
+def long_lines(text):
+    """Line numbers of prose lines wider than WIDTH: code, tables and unbreakable lines exempt."""
+    out, fence = [], False
+    for n, line in enumerate(text.splitlines(), 1):
+        if FENCE.match(line):
+            fence = not fence
+            continue
+        if fence or line.startswith(("    ", "\t")) or line.lstrip().startswith("|") or len(line) <= WIDTH:
+            continue
+        if " " not in line.strip():
+            continue  # one long token (a URL, a path)
+        out.append(n)
+    return out
+
+
+def question_options(e):
+    path = ROOT / e.topic / "TODO.md"
+    lines = path.read_text().splitlines()[e.line :]
+    body = []
+    for line in lines:
+        if HEADING.match(line):
+            break
+        body.append(line)
+    return [x for x in body if re.match(r"^\s*[-*]\s*\[\d+\]\s+", x)]
+
+
+# --- herdr spaces (prototype; design: atc/spaces-design.md) --------------------------------------
+
+SPACES = (
+    STATE_DIR / "spaces.json"
+)  # {"groups": {"CTAS": ["delta-ctas", "uc-ctas"]}, "agents": {"kernel-ctas-op": "CTAS"}}
+HOME_SPACE = "ATC"  # the workspace ATC and the owner's own tabs live in
+
+
+def herdr_json(*args):
+    exe = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    p = subprocess.run([exe, *args], capture_output=True, text=True, check=False)
+    if p.returncode:
+        sys.exit(f"atc: herdr {' '.join(args)} failed: {(p.stderr or p.stdout).strip()}")
+    return json.loads(p.stdout)["result"]
+
+
+def space_plan():
+    """Each live herdr tab -> the space (workspace label) it belongs in, with the reason."""
+    try:
+        cfg = json.loads(SPACES.read_text())
+    except FileNotFoundError:
+        cfg = {}
+    groups = cfg.get("groups") or {}
+    of_topic = {t: g for g, ts in groups.items() for t in ts}
+    agent_space = {k.lower(): v for k, v in (cfg.get("agents") or {}).items()}
+    rows = {r["topic"]: r for r in topic_rows()}
+
+    def space_for(topic):
+        """A topic's space: its group; a pinned topic outside any group gets its own; else home."""
+        if topic in of_topic:
+            return of_topic[topic]
+        if topic in rows and rows[topic]["band"] == "pinned":
+            return topic
+        return HOME_SPACE
+
+    claimed = {}
+    for ref, (agent, _) in read_claims().items():
+        m = REF.match(ref)
+        if m:
+            claimed.setdefault(agent.lower(), m[1])
+    workspaces = herdr_json("workspace", "list")["workspaces"]
+    agents = herdr_json("agent", "list")["agents"]
+    by_tab = {}
+    for a in agents:
+        by_tab.setdefault(a.get("tab_id"), []).append(a)
+    plan = []
+    for ws in workspaces:
+        for t in herdr_json("tab", "list", "--workspace", ws["workspace_id"])["tabs"]:
+            label, names = t.get("label") or "", [a.get("name") for a in by_tab.get(t["tab_id"], []) if a.get("name")]
+            target, why = HOME_SPACE, "no claim, no topic tab label: stays home"
+            for n in names:
+                if n.lower() in agent_space:
+                    target, why = agent_space[n.lower()], f"spaces.json agents: {n}"
+                    break
+                if n.lower() in claimed:
+                    target, why = space_for(claimed[n.lower()]), f"{n} claims in {claimed[n.lower()]}"
+                    break
+            else:
+                # The tab label names a topic, or starts with one (`delta-neo-gaps` -> delta-neo).
+                hit = label if label in rows or label in of_topic else None
+                hit = hit or max((t for t in [*rows, *of_topic] if label.startswith(t + "-")), key=len, default=None)
+                if hit:
+                    target, why = space_for(hit), f"tab label {'=' if hit == label else 'starts with'} topic {hit}"
+            if label == HOME_SPACE or ws.get("label") != HOME_SPACE and target == HOME_SPACE:
+                target, why = ws.get("label"), "home tab / not ATC's to move"
+            plan.append({"workspace": ws, "tab": t, "agents": names, "target": target, "why": why})
+    return plan, workspaces, groups, rows
+
+
+def cmd_spaces(args):
+    if not args.dry_run:
+        sys.exit("atc: only `atc spaces sync --dry-run` exists so far (the design is open: atc/spaces-design.md)")
+    plan, workspaces, groups, rows = space_plan()
+    have = {w.get("label"): w["workspace_id"] for w in workspaces}
+    want = sorted(
+        {p["target"] for p in plan}
+        | {t for t, r in rows.items() if r["band"] == "pinned" and t not in {x for g in groups.values() for x in g}}
+        | set(groups)
+    )
+    print("spaces (herdr workspaces), in order:")
+    order = [HOME_SPACE] + [w for w in want if w != HOME_SPACE]
+    for w in order:
+        state = f"exists {have[w]}" if w in have else "create: herdr workspace create --label " + w + " --no-focus"
+        print(f"  {w:<16} {state}")
+    print("moves:")
+    n = 0
+    for p in plan:
+        cur = p["workspace"].get("label")
+        if p["target"] == cur:
+            continue
+        n += 1
+        tid, label = p["tab"]["tab_id"], p["tab"].get("label") or "?"
+        dest = have.get(p["target"], f"<{p['target']}>")
+        print(f"  tab {tid} {label!r} [{', '.join(p['agents']) or 'no agent'}] {cur} -> {p['target']}  ({p['why']})")
+        panes = [
+            x
+            for x in herdr_json("pane", "list", "--workspace", p["workspace"]["workspace_id"])["panes"]
+            if x.get("tab_id") == tid
+        ]
+        for i, pane in enumerate(panes):
+            how = f"--workspace {dest} --new-tab" if i == 0 else "--tab <the new tab> --split right"
+            print(f"      herdr pane move {pane['pane_id']} {how}")
+    print("stays:")
+    for p in plan:
+        if p["target"] == p["workspace"].get("label"):
+            print(f"  tab {p['tab']['tab_id']} {p['tab'].get('label')!r} in {p['target']}  ({p['why']})")
+    print(f"{n} tab moves; nothing was changed (dry run)")
+
+
+# --- branches: open PRs vs local push branches and worktrees (AGENTS.md "Branches and worktrees") ---
+
+SRC = Path(os.environ.get("ATC_SRC", "/opt/workspace/src/d"))
+
+
+def git_in(repo, *args):
+    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def gh_owner_repo(url):
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url or "")
+    return (m[1], m[2]) if m else (None, None)
+
+
+def slug(repo, n, title, full=None):
+    """The registry's slug (atc/slugs.tsv) when it has one, else one from the title (not recorded).
+    repo: the checkout's dir name; full: its owner/repo, when known."""
+    reg = Registry()
+    short = reg.short(full or repo) or repo
+    return reg.ref(f"{short}#{n}") or f"{short}#{n}--{make_slug(title)}"
+
+
+def worktrees(repo):
+    """branch -> worktree path, from `git worktree list --porcelain`."""
+    out, cur = {}, None
+    for line in (git_in(repo, "worktree", "list", "--porcelain") or "").splitlines():
+        if line.startswith("worktree "):
+            cur = line[9:]
+        elif line.startswith("branch refs/heads/") and cur:
+            out[line[18:]] = cur
+    return out
+
+
+def relation(repo, local, remote):
+    """equal / ahead N / behind N / diverged N/M vs the PR's GitHub head; ? if that sha is not fetched."""
+    if local == remote:
+        return "equal"
+    if git_in(repo, "cat-file", "-e", f"{remote}^{{commit}}") is None:
+        return "? (gh head not fetched)"
+    a = git_in(repo, "rev-list", "--count", f"{remote}..{local}")
+    b = git_in(repo, "rev-list", "--count", f"{local}..{remote}")
+    a, b = int(a or 0), int(b or 0)
+    return f"ahead {a}" if a and not b else f"behind {b}" if b and not a else f"diverged {a}/{b}"
+
+
+def branch_rows(repo):
+    """One row per open PR of ours (by us, or from our fork, or with a local head-named branch), then scratch."""
+    name = repo.name
+    _, me = (
+        None,
+        gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[
+            0
+        ],
+    )
+    up_owner, up_repo = gh_owner_repo(
+        git_in(repo, "remote", "get-url", "upstream") or git_in(repo, "remote", "get-url", "origin")
+    )
+    gh = os.environ.get("ATC_GH", "gh")
+    fields = "number,headRefName,headRefOid,headRepositoryOwner,isDraft,title,author,baseRefName"
+    p = subprocess.run(
+        [gh, "pr", "list", "-R", f"{up_owner}/{up_repo}", "--state", "open", "--limit", "200", "--json", fields],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prs = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else []
+    wts = worktrees(repo)
+    remote = next((r for r in ("upstream", "origin", "benfleis") if git_in(repo, "remote", "get-url", r)), "origin")
+    # One for-each-ref instead of a rev-parse per PR (duckdb has hundreds of open PRs).
+    heads = dict(
+        line.split(" ", 1)[::-1]
+        for line in (
+            git_in(repo, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads") or ""
+        ).splitlines()
+    )
+    rows, used = [], set()
+    for pr in sorted(prs, key=lambda x: x["number"]):
+        head, owner = pr["headRefName"], (pr.get("headRepositoryOwner") or {}).get("login", "")
+        author = (pr.get("author") or {}).get("login", "")
+        local = heads.get(head)
+        if not (local or me in (owner, author)):
+            continue
+        used.add(head)
+        wt = wts.get(head)
+        want = [f"local/{head}", f"local/{head}--pr{pr['number']}"]
+        dirty = len((git_in(wt, "status", "--porcelain") or "").splitlines()) if wt else None
+        base = pr.get("baseRefName") or "main"
+        behind = git_in(repo, "rev-list", "--count", f"{local}..{remote}/{base}") if local else None
+        rows.append(
+            {
+                "repo": name,
+                "kind": "pr",
+                "pr": pr["number"],
+                "slug": slug(name, pr["number"], pr["title"], f"{up_owner}/{up_repo}"),
+                "draft": pr.get("isDraft", False),
+                "head": f"{owner}:{head}",
+                "gh_sha": pr["headRefOid"][:7],
+                "branch": head if local else None,
+                "local_sha": local[:7] if local else None,
+                "worktree": str(Path(wt).relative_to(repo)) if wt and wt.startswith(str(repo) + "/") else wt,
+                "convention": bool(wt) and any(wt == str(repo / w) for w in want),
+                "vs_github": relation(repo, local, pr["headRefOid"]) if local else "MISSING",
+                "dirty": dirty,
+                "base": base,
+                "behind_base": int(behind) if behind else 0,
+            }
+        )
+    for br, wt in sorted(wts.items()):
+        if br in used or wt == str(repo):
+            continue
+        kind = "scratch" if br.startswith(("stack/", "tmp/")) else "no-pr"
+        rows.append(
+            {
+                "repo": name,
+                "kind": kind,
+                "branch": br,
+                "worktree": str(Path(wt).relative_to(repo)) if wt.startswith(str(repo) + "/") else wt,
+                "local_sha": (git_in(repo, "rev-parse", "--short", br) or ""),
+            }
+        )
+    return rows
+
+
+def cmd_branches(args):
+    repos = (
+        [SRC / r for r in args.repos]
+        if args.repos
+        else sorted(d for d in SRC.iterdir() if (d / "local").is_dir() and (d / ".git").exists())
+    )
+    rows = [r for repo in repos for r in branch_rows(repo)]
+    if args.json:
+        for r in rows:
+            print(json.dumps(r))
+        return
+    for repo in repos:
+        mine = [r for r in rows if r["repo"] == repo.name]
+        print(f"{repo.name}  ({repo})")
+        for r in [x for x in mine if x["kind"] == "pr"]:
+            state = r["vs_github"] + (f", {r['dirty']} dirty" if r["dirty"] else "")
+            state += f", {r['behind_base']} behind {r['base']}" if r["behind_base"] else ""
+            if r["worktree"] and not r["convention"]:
+                state += ", off-convention path"
+            draft = "draft " if r["draft"] else ""
+            print(f"  {r['slug'][:44]:<44} {draft}{r['head']} @ {r['gh_sha']}"[:100])
+            if r["branch"]:
+                where = f"{r['branch']} @ {r['local_sha']} in {r['worktree'] or 'no worktree'}"
+            else:
+                where = "no local branch"
+            print(f"      [{state}] {where}"[:100])
+        other = [x for x in mine if x["kind"] != "pr"]
+        if other:
+            print("  not tied to an open PR:")
+            for r in other:
+                print(f"      {r['kind']:<8} {r['branch']} @ {r['local_sha']} in {r['worktree']}"[:100])
+
+
+# --- slugs: `<repo>#<n>--<slug>` refs (AGENTS.md "Referring to PRs, issues and branches") ---------
+#
+# Two tables, tab-separated with a header row (DuckDB: `read_csv('atc/slugs.tsv')`):
+#   atc/repos.tsv  short, repo          the short names (uc, az, delta): an alias table, by hand
+#   atc/slugs.tsv  repo, number, slug   the one slug of each issue or PR, by `atc slug`
+# They join on `repo` (owner/repo). A slug belongs to the issue, not to the short name. The lint
+# knows only the repos named there (repos.tsv, or a repo with a slug in slugs.tsv): no list of
+# words to skip. It checks only text being added (old notes predate the rule).
+
+REPOS = ROOT / "atc" / "repos.tsv"
+SLUGS = ROOT / "atc" / "slugs.tsv"
+REPOS_COLS, SLUGS_COLS = ("short", "repo"), ("repo", "number", "slug")
+SLUG_WORDS = 4
+STOP_WORDS = {
+    *("a", "an", "the", "of", "to", "and", "or", "in", "into", "on", "for", "with", "from", "by", "at", "as"),
+    *("is", "are", "be", "it", "its", "i", "am", "we", "do", "does", "this", "that", "when", "please"),
+}
+SLUG_MAX_WORDS = 5  # a notes slug longer than this is a cut-off title, not a chosen slug
+COMMIT_TYPES = ("feat", "fix", "chore", "test", "ci", "docs", "wip", "refactor", "build", "perf", "automated")
+# Leading `## `, `[1.5]`, `feature request:`, `word:` and commit types (`feat(x):`, `Chore/`).
+TITLE_PREFIX = re.compile(
+    r"^\s*(?:#+\s+|\[[^\]]*\]\s*|feature request\s*:?\s*|[a-z]+(?:\([^)]*\))?!?:\s*"
+    rf"|(?:{'|'.join(COMMIT_TYPES)})(?:\([^)]*\))?!?/\s*)+"
+)
+# A ref: a repo name not preceded by `owner/` (GitHub's own syntax) or a word, `#<n>`, then `--`
+# and the slug words if any (`-`: the old form). Groups: name, number, `--` or `-`, slug.
+# A slug starts with a letter (`delta#420-423` is a range). `uc#150--Foo` (an odd slug) is left
+# alone rather than called bare.
+REF_IN_TEXT = re.compile(r"(?<![\w/.#-])([A-Za-z][\w.-]*?)#(\d+)(?:(--?)([a-z][a-z0-9]*(?:-[a-z0-9]+)*))?(?![\w#]|-\w)")
+TICKS = re.compile(r"`+")
+URL = re.compile(r"<?https?://[^\s>)]*>?")
+LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
+GH_REF = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+)(?:#|/(?:issues|pull)/)(\d+)\b")
+SHORT_REF = re.compile(r"^([A-Za-z][\w.-]*?)#(\d+)(?:--?[a-z0-9]+(?:-[a-z0-9]+)*)?$")
+
+
+def read_tsv(path, cols):
+    """The rows of a tab-separated table whose first line is the header `cols`."""
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    if not lines or tuple(lines[0].split("\t")) != cols:
+        sys.exit(f"atc: {path}: the first line must be the header {chr(9).join(cols)!r} (tab-separated)")
+    rows = [tuple(x.strip() for x in line.split("\t")) for line in lines[1:]]
+    bad = [n for n, r in enumerate(rows, 2) if len(r) != len(cols)]
+    if bad:
+        sys.exit(f"atc: {path}:{bad[0]}: want {len(cols)} tab-separated columns")
+    return rows
+
+
+def write_tsv(path, cols, rows):
+    path.parent.mkdir(exist_ok=True)
+    tmp = path.with_name(f".{path.name}.atc-{os.getpid()}")
+    tmp.write_text("".join("\t".join(map(str, r)) + "\n" for r in [cols, *rows]))
+    os.replace(tmp, path)
+
+
+class Registry:
+    """The two tables. A key is a ref without its slug, by the name refs use: `uc#150`, or
+    `delta-kernel-rs#612` for a repo with no short name."""
+
+    def __init__(self, repos_path=None, slugs_path=None):
+        self.repos_path, self.slugs_path = repos_path or REPOS, slugs_path or SLUGS
+        self.repos = dict(read_tsv(self.repos_path, REPOS_COLS))  # short -> owner/repo
+        self.by_num = {}  # (owner/repo, n) -> slug
+        for repo, n, slug in read_tsv(self.slugs_path, SLUGS_COLS):
+            if not n.isdigit():
+                sys.exit(f"atc: {self.slugs_path}: not a number: {n!r}")
+            self.by_num[(repo, int(n))] = slug
+        self.dirty = set()
+        self.index()
+
+    def index(self):
+        """Every name of a repo -> owner/repo: its short name, its GitHub name (`duckdb-delta`),
+        `owner/repo`; and owner/repo -> the name refs use (the short name, else the GitHub name)."""
+        self.alias, self.name = {}, {}
+        for short, full in self.repos.items():
+            self.alias[full.split("/")[-1].lower()] = self.alias[full.lower()] = full
+        for short, full in self.repos.items():
+            self.alias[short.lower()] = full
+            if full not in self.name or len(short) < len(self.name[full]):
+                self.name[full] = short
+        # A repo with slugs but no short name goes by its GitHub name, or by owner/repo when
+        # another repo has that name (`delta-io/delta` next to `delta`).
+        for full in sorted({f for f, _ in self.by_num} - set(self.repos.values())):
+            gh_name = full.split("/")[-1]
+            self.alias[full.lower()] = full
+            if self.alias.setdefault(gh_name.lower(), full) == full:
+                self.name[full] = gh_name
+            else:
+                self.name[full] = full
+
+    def short(self, name):
+        """The name refs use for a repo known by any of its names, or None."""
+        full = self.alias.get(name.lower())
+        return self.name.get(full) if full else None
+
+    def num(self, key):
+        """`uc#150` -> ("duckdb/unity_catalog", 150)."""
+        name, n = key.split("#")
+        return self.alias[name.lower()], int(n)
+
+    def slug(self, key):
+        name = key.split("#")[0].lower()
+        return self.by_num.get(self.num(key)) if name in self.alias else None
+
+    def ref(self, key):
+        """`uc#150` -> `uc#150--ccv2-default-schema`, or None."""
+        s = self.slug(key)
+        return f"{key}--{s}" if s else None
+
+    def url(self, key):
+        full, n = self.num(key)
+        return f"https://github.com/{full}/issues/{n}"
+
+    def link(self, key):
+        return f"[{self.ref(key)}]({self.url(key)})"
+
+    def add_repo(self, full):
+        """The name refs use for owner/repo. A repo with no row goes by its GitHub name (it gets
+        no repos.tsv row; its slugs make it known)."""
+        if name := self.short(full):
+            return name
+        name = full.split("/")[-1]
+        if name.lower() in self.alias:
+            sys.exit(f"atc: {name} names {self.alias[name.lower()]} already; give {full} a short name in {REPOS}")
+        self.alias[full.lower()] = self.alias[name.lower()] = full
+        self.name[full] = name
+        return name
+
+    def add_short(self, short, full):
+        if short.lower() not in self.alias and full.lower() not in self.alias:
+            self.repos[short] = full
+            self.dirty.add("repos")
+
+    def taken(self, full):
+        return {s for (r, _), s in self.by_num.items() if r == full}
+
+    def set(self, key, slug):
+        k = self.num(key)
+        if self.by_num.get(k) != slug:
+            self.by_num[k] = slug
+            self.dirty.add("slugs")
+
+    def save(self):
+        """Write the tables that changed; the paths written, for the commit."""
+        out = []
+        if "repos" in self.dirty:
+            write_tsv(self.repos_path, REPOS_COLS, sorted(self.repos.items()))
+            out.append(self.repos_path)
+        if "slugs" in self.dirty:
+            write_tsv(self.slugs_path, SLUGS_COLS, [(r, n, s) for (r, n), s in sorted(self.by_num.items())])
+            out.append(self.slugs_path)
+        self.dirty = set()
+        return out
+
+
+def title_words(title):
+    """A title's words for a slug: no prefix, apostrophes or stop words; versions joined (`v2.0.1`
+    -> `v201`, as the notes write them); no number first (a slug starts with a letter)."""
+    t = TITLE_PREFIX.sub("", re.sub(r"['\u2019]", "", title.lower()))
+    t = re.sub(r"(?<=\w)\.(?=\d)", "", t)
+    words = [w for w in re.findall(r"[a-z0-9]+", t) if w not in STOP_WORDS]
+    while words and not words[0][0].isalpha():
+        words.pop(0)
+    return words or ["untitled"]
+
+
+def make_slug(title, taken=()):
+    """The first SLUG_WORDS words of the title; more (up to SLUG_MAX_WORDS), then `-2`, `-3`, ...
+    when that slug names another number of the same repo."""
+    words = title_words(title)
+    for n in range(SLUG_WORDS, SLUG_MAX_WORDS + 1):
+        s = "-".join(words[:n])
+        if s not in taken:
+            return s
+        if n >= len(words):
+            break
+    base, i = "-".join(words[:SLUG_WORDS]), 2
+    while f"{base}-{i}" in taken:
+        i += 1
+    return f"{base}-{i}"
+
+
+def chosen_slug(s):
+    """A slug the notes may keep: a few words, starting with a letter, not a commit title."""
+    words = s.split("-")
+    return len(words) <= SLUG_MAX_WORDS and s[:1].isalpha() and words[0] not in COMMIT_TYPES
+
+
+def gh_issue(full, n):
+    """(title, state) of owner/repo#n, issue or PR; None if GitHub does not answer. Read with the
+    read-only gh-benfleis-ro beside this script (it sees the private repos too); ATC_GH names a
+    gh-like command (`ATC_GH api repos/.../issues/N`) instead, e.g. for tests."""
+    gh = os.environ.get("ATC_GH")
+    ro = Path(__file__).resolve().with_name("gh-benfleis-ro")
+    if gh:
+        cmd = [gh, "api", f"repos/{full}/issues/{n}"]
+    elif ro.exists():
+        cmd = [str(ro), "issue", full, str(n)]
+    else:
+        cmd = ["gh", "api", f"repos/{full}/issues/{n}"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+        d = json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        d = None
+    return (d.get("title") or "", d.get("state") or "") if isinstance(d, dict) and "title" in d else None
+
+
+def gh_many(pairs):
+    """{(full, n): (title, state) or None}, eight at a time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pairs = sorted(set(pairs))
+    with ThreadPoolExecutor(8) as ex:
+        return dict(zip(pairs, ex.map(lambda p: gh_issue(*p), pairs)))
+
+
+def masked_lines(text):
+    """The lines of text with code, `>` quotes, URLs and link targets blanked (same columns). A
+    code span may run over a line break within its paragraph, as in Markdown."""
+    out, fence, tick = [], False, None
+    for line in text.split("\n"):
+        if FENCE.match(line):
+            fence, tick = not fence, None
+            out.append("")
+            continue
+        if fence or line.lstrip().startswith(">"):
+            out.append("")
+            continue
+        if not line.strip():
+            tick = None
+        chars, pos = list(line), 0
+
+        def blank(i, j, chars=chars):
+            chars[i:j] = " " * (j - i)
+
+        if tick:  # a span from an earlier line
+            end = line.find(tick)
+            if end < 0:
+                out.append("")
+                continue
+            blank(0, end + len(tick))
+            pos, tick = end + len(tick), None
+        while m := TICKS.search(line, pos):
+            end = line.find(m[0], m.end())
+            if end < 0:
+                blank(m.start(), len(line))
+                tick = m[0]
+                break
+            blank(m.start(), end + len(m[0]))
+            pos = end + len(m[0])
+        for pat in (URL, LINK_TARGET):
+            for m in pat.finditer(line):
+                chars[m.start() : m.end()] = " " * (m.end() - m.start())
+        out.append("".join(chars))
+    return out
+
+
+def ref_problems(text, reg, lines=None):
+    """[(line, col, end, found, key, kind)] for refs to a known repo that are bare, use a long repo
+    name, or carry another slug than the registry's. `lines`: only these line numbers (1-based)."""
+    out = []
+    for i, line in enumerate(masked_lines(text), 1):
+        if lines is not None and i not in lines:
+            continue
+        for m in REF_IN_TEXT.finditer(line):
+            short = reg.short(m[1])
+            if not short:
+                continue
+            key, have = f"{short}#{int(m[2])}", m[4]
+            if not have:
+                kind = "bare"
+            elif m[1] != short:
+                kind = "long name"
+            elif m[3] == "-":
+                kind = "single dash"
+            elif reg.slug(key) and reg.slug(key) != have:
+                kind = "other slug"
+            else:
+                continue
+            out.append((i, m.start(), m.end(), m[0], key, kind))
+    return out
+
+
+def problem_lines(probs, reg, where):
+    for n, _a, _b, found, key, kind in probs:
+        want = reg.ref(key)
+        hint = want if want else f"no slug yet: atc slug {key} --as <you>"
+        yield f"{where}:{n}: {kind} ref {found} -> {hint}"
+
+
+def refuse_bare(text, where, args):
+    """Exit before a write when text adds a bare or off-registry ref, unless --allow-bare."""
+    if getattr(args, "allow_bare", False):
+        return
+    reg = Registry()
+    probs = ref_problems(text, reg)
+    if not probs:
+        return
+    msg = "\n".join(problem_lines(probs, reg, where))
+    sys.exit(
+        f"atc: refs must be `<repo>#<n>--<slug>` (AGENTS.md):\n{msg}\n"
+        "Fix the text (`atc slug --fix -` rewrites it), or pass --allow-bare."
+    )
+
+
+def added_lines(paths=None, cached=False):
+    """{path relative to ROOT: {line numbers added vs HEAD}} for the .md files under paths; an
+    untracked file counts as all added. None for a path means every line."""
+    spec = ["--", *(paths or ["."])]
+    out = {}
+    diff = git("--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-U0", "HEAD", *spec, check=False).stdout
+    cur = None
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            if cur and cur.endswith(".md"):
+                out.setdefault(cur, set())
+            else:
+                cur = None
+        elif cur and (m := re.match(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)):
+            start, count = int(m[1]), int(m[2] if m[2] is not None else 1)
+            out[cur].update(range(start, start + count))
+    others = git("--literal-pathspecs", "ls-files", "--others", "--exclude-standard", *spec, check=False).stdout
+    for p in others.splitlines():
+        if p.endswith(".md"):
+            out[p] = None
+    return out
+
+
+def changed_problems(paths=None):
+    reg = Registry()
+    if not reg.alias:
+        return reg, []
+    res = []
+    for rel, nums in sorted(added_lines(paths).items()):
+        try:
+            text = (ROOT / rel).read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        res += list(problem_lines(ref_problems(text, reg, nums), reg, rel))
+    return reg, res
+
+
+def parse_ref(s, reg):
+    """(short, n) for `uc#150`, `uc#150--any-slug`, `owner/repo#150` or a GitHub issue/PR URL."""
+    s = s.strip()
+    if m := GH_REF.match(s):
+        return reg.add_repo(f"{m[1]}/{m[2]}"), int(m[3])
+    if m := SHORT_REF.match(s):
+        short = reg.short(m[1])
+        if not short:
+            sys.exit(f"atc: no repo named {m[1]!r} in {REPOS} or {SLUGS}; give owner/repo#{m[2]}")
+        return short, int(m[2])
+    sys.exit(f"atc: not a ref: {s!r}; give <repo>#<n>, owner/repo#<n> or a GitHub URL")
+
+
+def derive(reg, keys):
+    """Give every key with no slug one from its GitHub title; report the ones GitHub did not answer."""
+    missing = [k for k in keys if not reg.slug(k)]
+    got = gh_many(reg.num(k) for k in missing)
+    failed = []
+    for k in missing:
+        info = got.get(reg.num(k))
+        if info:
+            reg.set(k, make_slug(info[0], reg.taken(reg.num(k)[0])))
+        else:
+            failed.append(k)
+    return failed
+
+
+def save_registry(reg, args, msg):
+    if not reg.dirty:
+        return
+    agent = agent_name(args)
+    require_repo()
+    paths = reg.save()
+    # The commit line goes to stderr: stdout is the slug, for `$(atc slug ...)`.
+    from contextlib import redirect_stdout
+
+    with redirect_stdout(sys.stderr):
+        commit(paths, msg, agent)
+
+
+# Lines whose text is, or must match, a title: entry headings, fields (`Parent:`, `Status:
+# blocked-by ...`) and priority items (`- <date> <title>`, not an appended `- <date> <HH:MM>Z`).
+# On a board card, `# ` is the issue's title (GitHub renders no Markdown there) and
+# `- [ ] github:owner/repo#N ...` lines are made by the board from other issues' titles.
+NAMES_AN_ENTRY = re.compile(
+    r"^(?:#{1,2} |[A-Z][a-z]+: |- (?:\d{4}-\d{2}(?:-\d{2})?|undated) (?!\d\d:\d\dZ)|\s*- \[[ xX]\] github:)"
+)
+
+
+def fix_text(text, reg, link=False, only=None):
+    """text with bare or long-name refs rewritten to the registry's slug (or link); with link, also
+    slugged refs outside a link. Refs in code, quotes and URLs stay, and so do lines that name an
+    entry (a changed title would orphan its claims and priority items). only: keys to touch."""
+    lines = text.split("\n")
+    masked = masked_lines(text)
+    for i, line in enumerate(masked):
+        if NAMES_AN_ENTRY.match(lines[i]):
+            continue
+        edits = []
+        for m in REF_IN_TEXT.finditer(line):
+            short = reg.short(m[1])
+            key = f"{short}#{int(m[2])}" if short else None
+            if not key or not reg.slug(key) or (only is not None and key not in only):
+                continue
+            plain = m[1] == short and m[3] == "--" and m[4] == reg.slug(key)
+            raw = lines[i]  # the masked line has the link target blanked
+            in_link = raw[: m.start()].endswith("[") and raw[m.end() :].startswith("](")
+            if plain and (not link or in_link):
+                continue
+            new = reg.link(key) if link and not in_link else reg.ref(key)
+            edits.append((m.start(), m.end(), new))
+        for a, b, new in reversed(edits):
+            lines[i] = lines[i][:a] + new + lines[i][b:]
+    return "\n".join(lines)
+
+
+def dash_text(text, reg):
+    """(text with `<repo>#<n>-<slug>` as `<repo>#<n>--<slug>`, count): the one-time move to the
+    double dash. Mechanical: everywhere but URLs (titles, claims, code alike, so refs to entries
+    stay equal), known repos only, the slug as written."""
+    out, count = [], 0
+    for line in text.split("\n"):
+        blank = list(line)
+        for m in URL.finditer(line):
+            blank[m.start() : m.end()] = " " * (m.end() - m.start())
+        edits = [m.start(3) for m in REF_IN_TEXT.finditer("".join(blank)) if m[3] == "-" and reg.short(m[1])]
+        for at in reversed(edits):
+            line = line[:at] + "-" + line[at:]
+        count += len(edits)
+        out.append(line)
+    return "\n".join(out), count
+
+
+def slug_dashes(args, reg):
+    """Rewrite single-dash refs in the PATHs (files, or dirs: their .md and .log files) in place."""
+    if not reg.alias:
+        sys.exit(f"atc: no repos in {REPOS} or {SLUGS}; run atc slug --backfill first")
+    if args.refs == ["-"]:
+        sys.stdout.write(dash_text(sys.stdin.read(), reg)[0])
+        return
+    files = []
+    for p in map(Path, args.refs):
+        files += (
+            sorted(x for x in p.rglob("*") if x.suffix in (".md", ".log") and ".git" not in x.parts)
+            if p.is_dir()
+            else [p]
+        )
+    total = 0
+    for f in files:
+        try:
+            text = f.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        new, n = dash_text(text, reg)
+        if n:
+            f.write_text(new)
+            total += n
+            print(f"{n:5} {f}")
+    print(f"{total} refs in {len(files)} files")
+
+
+_DASH_REG = []
+
+
+def dashed(ref):
+    """REF (an entry ref, a title) as --dashes would write it now; unchanged with no registry."""
+    if "#" not in ref:
+        return ref
+    if not _DASH_REG:
+        _DASH_REG.append(Registry())
+    return dash_text(ref, _DASH_REG[0])[0] if _DASH_REG[0].alias else ref
+
+
+def harvest(texts, reg):
+    """The slugs the notes use in prose (not code, quotes or URLs), chosen ones only (see
+    chosen_slug): key -> [(slug, uses), ...], the most used first, the later file winning a tie."""
+    from collections import Counter
+
+    seen, last = Counter(), {}
+    for order, text in enumerate(texts):
+        for m in REF_IN_TEXT.finditer("\n".join(masked_lines(text))):
+            short = reg.short(m[1])
+            if short and m[4] and chosen_slug(m[4]):
+                k = (f"{short}#{int(m[2])}", m[4])
+                seen[k] += 1
+                last[k] = order
+    out = {}
+    for (key, s), c in sorted(seen.items(), key=lambda kv: (-kv[1], -last[kv[0]])):
+        out.setdefault(key, []).append((s, c))
+    return out
+
+
+def assign(reg, cands):
+    """Give each key with no slug the first of its candidates that no other number of its repo has;
+    the key whose best candidate is used most picks first. Keys left over get theirs from GitHub."""
+    for key, opts in sorted(cands.items(), key=lambda kv: -kv[1][0][1]):
+        if reg.slug(key):
+            continue
+        taken = reg.taken(reg.num(key)[0])
+        pick = next((s for s, _ in opts if s not in taken), None)
+        if pick:
+            reg.set(key, pick)
+
+
+def note_files():
+    """Every .md file under ROOT, oldest change first."""
+    files = []
+    for p in ROOT.rglob("*.md"):
+        try:
+            if ".git" not in p.parts and p.is_file():
+                files.append((p.stat().st_mtime, p))
+        except OSError:
+            pass
+    return [p for _, p in sorted(files)]
+
+
+def read_texts(paths):
+    out = []
+    for p in paths:
+        try:
+            out.append(p.read_text())
+        except (OSError, UnicodeDecodeError):
+            pass
+    return out
+
+
+def all_keys(texts, reg):
+    keys = set()
+    for text in texts:
+        for m in REF_IN_TEXT.finditer("\n".join(masked_lines(text))):
+            if short := reg.short(m[1]):
+                keys.add(f"{short}#{int(m[2])}")
+    return keys
+
+
+def src_repos():
+    """{short: owner/repo} from the checkouts under $ATC_SRC (upstream, else origin); the shortest
+    name wins when two checkouts share a repo."""
+    out = {}
+    if not SRC.is_dir():
+        return out
+    for d in sorted(SRC.iterdir(), key=lambda d: (len(d.name), d.name)):
+        if not (d / ".git").exists() or "--" in d.name:
+            continue
+        o, r = gh_owner_repo(git_in(d, "remote", "get-url", "upstream") or git_in(d, "remote", "get-url", "origin"))
+        if o and f"{o}/{r}" not in out.values():
+            out[d.name] = f"{o}/{r}"
+    return out
+
+
+def cmd_slug(args):
+    reg = Registry()
+    if args.backfill:
+        return slug_backfill(args, reg)
+    if args.fix:
+        return slug_fix(args, reg)
+    if args.dashes:
+        return slug_dashes(args, reg)
+    if args.check_links:
+        return slug_check_links(args, reg)
+    if not args.refs:
+        sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
+    keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
+    new = [k for k in keys if not reg.slug(k)]
+    failed = derive(reg, keys)
+    if failed:
+        sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (no such number, or no read access)")
+    save_registry(reg, args, f"chore(tasks): slug {', '.join(reg.ref(k) for k in new)}")
+    for k in keys:
+        if args.json:
+            print(json.dumps({"ref": k, "slug": reg.ref(k), "url": reg.url(k), "link": reg.link(k)}))
+        else:
+            print(reg.link(k) if args.link else reg.ref(k))
+
+
+def slug_fix(args, reg):
+    """Rewrite refs in files (in place, not committed) or stdin (to stdout). New numbers get a slug
+    from GitHub; --open touches only refs to issues and PRs open on GitHub."""
+    paths = args.refs or ["-"]
+    texts = {p: (sys.stdin.read() if p == "-" else Path(p).read_text()) for p in paths}
+    keys = set()
+    for text in texts.values():
+        keys |= {k for *_, k, _kind in ref_problems(text, reg)}
+        if args.link:
+            keys |= all_keys([text], reg)
+    failed = derive(reg, keys)
+    only = None
+    if args.open:
+        got = gh_many(reg.num(k) for k in keys)
+        state = {k: (got.get(reg.num(k)) or ("", ""))[1] for k in keys}
+        only = {k for k, st in state.items() if st == "open"}
+    for k in failed:
+        print(f"atc: GitHub has no title for {k}; left as is", file=sys.stderr)
+    for p, text in texts.items():
+        fixed = fix_text(text, reg, link=args.link, only=only)
+        if p == "-":
+            sys.stdout.write(fixed)
+        elif fixed != text:
+            Path(p).write_text(fixed)
+            print(f"fixed {p}", file=sys.stderr)
+    if reg.dirty:
+        save_registry(reg, args, "chore(tasks): slug new refs (atc slug --fix)")
+
+
+def link_problems(text, reg):
+    """[(line, message)] for refs a GitHub-synced text must write as links: every ref to a known
+    repo outside code and quotes that `--fix --link` would rewrite, or that has no slug yet."""
+    out = []
+    fixed = fix_text(text, reg, link=True).split("\n")
+    for i, (a, b) in enumerate(zip(text.split("\n"), fixed), 1):
+        if a != b:
+            out.append((i, f"ref not as a link: {a.strip()[:60]!r} -> {b.strip()[:90]!r}"))
+    for n, _a, _b, found, key, _kind in ref_problems(text, reg):
+        if not reg.slug(key):
+            out.append((n, f"bare ref {found}, no slug yet: atc slug {key} --as <you>"))
+    return sorted(out)
+
+
+def slug_check_links(args, reg):
+    """Exit 1 listing the refs in the PATHs (or stdin) that are not links (see link_problems)."""
+    bad = 0
+    for p in args.refs or ["-"]:
+        text = sys.stdin.read() if p == "-" else Path(p).read_text()
+        for n, msg in link_problems(text, reg):
+            print(f"{p}:{n}: {msg}")
+            bad += 1
+    if bad:
+        sys.exit(1)
+
+
+def slug_backfill(args, reg):
+    """Give every number the notes name a slug: repos from $ATC_SRC, slugs the notes use, the rest
+    from GitHub titles."""
+    for short, full in src_repos().items():
+        reg.add_short(short, full)
+    reg.index()
+    texts = read_texts(note_files())
+    assign(reg, harvest(texts, reg))
+    keys = all_keys(texts, reg)
+    from_notes = len([k for k in keys if reg.slug(k)])
+    if args.dry_run:
+        print(f"{len(reg.repos)} repos, {len(keys)} numbers, {from_notes} with a slug already")
+        print(f"{len(keys) - from_notes} to derive from GitHub titles (not fetched: --dry-run)")
+        return
+    failed = derive(reg, keys)
+    derived = len(keys) - from_notes - len(failed)
+    print(f"{len(reg.repos)} repos, {len(keys)} numbers: {from_notes} had a slug, {derived} new from GitHub")
+    for k in sorted(failed):
+        print(f"  no title on GitHub: {k}")
+    save_registry(reg, args, "chore(tasks): slug backfill")
+
+
+# ---------------------------------------------------------------- agents (the session list)
+
+AGENT_GROUPS = ("needs_you", "ready", "working", "idle", "done")
+AGENT_LABELS = {
+    "needs_you": "Needs you",
+    "ready": "Ready for review",
+    "working": "Working",
+    "idle": "Idle",
+    "done": "Done",
+}
+AGENT_WINDOW_DAYS = 30
+STATUS_DIR = STATE_DIR / "status"
+WORKBOARD_BRANCH = "workboard"
+PLAN_PATH = "board/outbox/plan.json"
+
+
+def herdr_agents():
+    """herdr's agents (name, state, pane); [] when herdr is not there. ATC_HERDR overrides `herdr`."""
+    try:
+        p = subprocess.run(
+            [os.environ.get("ATC_HERDR", "herdr"), "agent", "list"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if p.returncode:
+        return []
+    try:
+        return json.loads(p.stdout).get("result", {}).get("agents", [])
+    except ValueError:
+        return []
+
+
+def agent_status(key):
+    """An agent's own status line (`atc status`), or None."""
+    f = STATUS_DIR / f"{key}.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def question_authors(entries, evs):
+    """Open Kind: question entries by the agent whose `note` filed them (case-folded name -> entries)."""
+    by_ref = {}
+    for ev in evs:
+        if ev["kind"] == "note" and ev["ref"] not in by_ref:
+            by_ref[ev["ref"]] = ev["agent"]
+    out = {}
+    for e in entries:
+        if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and e.ref in by_ref:
+            out.setdefault(by_ref[e.ref].lower(), []).append(e)
+    return out
+
+
+def plan_author():
+    """(agent, sha) of the last commit that wrote the board plan on branch workboard, if one is there."""
+    if git("cat-file", "-e", f"{WORKBOARD_BRANCH}:{PLAN_PATH}", check=False).returncode:
+        return None
+    out = git(
+        "log", "-1", "--format=%h%x1f%(trailers:key=Agent,valueonly)", WORKBOARD_BRANCH, "--", PLAN_PATH, check=False
+    ).stdout.strip()
+    if not out:
+        return None
+    sha, _, agent = out.partition("\x1f")
+    return (agent.strip() or HUMAN), sha
+
+
+def agent_rows(include_all=False):
+    """One row per agent, in the shape the agents view reads (atc/2026-11-18: request: WORKBOARD:
+    atc agents --json shape ...): join key the `--as` name, herdr names matched case-insensitively."""
+    t = now()
+    entries, _ = load()
+    evs = events(None, head(), after=t - timedelta(days=AGENT_WINDOW_DAYS))
+    held = read_claims()
+    last, names = {}, {}
+    for ev in evs:
+        if ev["agent"] == HUMAN:
+            continue
+        k = ev["agent"].lower()
+        last[k] = ev
+        names[k] = ev["agent"]
+    claims = {}
+    for ref, (agent, ts) in held.items():
+        claims.setdefault(agent.lower(), []).append((ts, ref))
+        names.setdefault(agent.lower(), agent)
+    herdr = {a["name"].lower(): a for a in herdr_agents() if a.get("name")}
+    for k, a in herdr.items():
+        names.setdefault(k, a["name"].upper())
+    questions = question_authors(entries, evs)
+    plan = plan_author()
+    rows = []
+    for k in sorted(names):
+        h = herdr.get(k)
+        hs = (h or {}).get("agent_status")
+        qs = questions.get(k, [])
+        st = agent_status(names[k]) or agent_status(k)
+        has_plan = bool(plan and plan[0].lower() == k)
+        cl = [ref for _, ref in sorted(claims.get(k, []), reverse=True)]
+        if qs or hs == "blocked":
+            group = "needs_you"
+        elif has_plan:
+            group = "ready"
+        elif hs == "working":
+            group = "working"
+        elif hs == "idle" or (h is None and cl):
+            group = "idle"
+        else:
+            group = "done"
+        ev = last.get(k)
+        if st and st.get("text"):
+            text, src = st["text"], "status"
+        elif qs:
+            text, src = qs[-1].title, "question"
+        elif ev:
+            text, src = f"{ev['kind']} {ev['ref']}", "event"
+        else:
+            text, src = "", None
+        times = [x for x in (ev and ev["time"], st and st.get("at")) if x]
+        latest = max(times) if times else None
+        age = (t - parse_ts(latest)).total_seconds() if latest else None
+        recent = age is not None and age < 86400
+        # default: everything but idle and done agents with nothing in the last day (and no pane)
+        if not include_all and group in ("idle", "done") and not recent and not (group == "done" and h):
+            continue
+        right = f"{len(qs)} q" if qs else "plan" if has_plan else ""
+        sess = (h or {}).get("agent_session") or {}
+        rows.append(
+            {
+                "name": names[k],
+                "herdr": h["name"] if h else None,
+                "pane": (h or {}).get("pane_id"),
+                "tab": (h or {}).get("tab_id"),
+                "workspace": (h or {}).get("workspace_id"),
+                "state": hs,
+                "group": group,
+                "text": text,
+                "text_from": src,
+                "claims": cl,
+                "questions": [e.ref for e in qs],
+                "right": right,
+                "last": latest,
+                "session": sess.get("value"),
+                "cwd": (h or {}).get("cwd"),
+            }
+        )
+    rows.sort(key=lambda r: (AGENT_GROUPS.index(r["group"]), -(parse_ts(r["last"]).timestamp() if r["last"] else 0)))
+    return rows
+
+
+def short_age(s):
+    if s is None:
+        return ""
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{s // n}{unit}"
+    return f"{s}s"
+
+
+def cmd_agents(args):
+    require_repo()
+    rows = agent_rows(args.all)
+    if args.json:
+        for r in rows:
+            print(json.dumps(r))
+        return
+    t = now()
+    counts = {g: sum(1 for r in rows if r["group"] == g) for g in AGENT_GROUPS}
+    print(" · ".join(f"{counts[g]} {AGENT_LABELS[g].lower()}" for g in AGENT_GROUPS if counts[g]) or "no agents")
+    glyph = {"needs_you": "?", "ready": "↑", "working": "⋯", "idle": "·", "done": "✓"}
+    for g in AGENT_GROUPS:
+        group = [r for r in rows if r["group"] == g]
+        if not group:
+            continue
+        print(f"\n{AGENT_LABELS[g]}")
+        for r in group:
+            age = short_age(int((t - parse_ts(r["last"])).total_seconds())) if r["last"] else ""
+            name = r["herdr"] or r["name"].lower()
+            line = f"{glyph[g]} {name:<16} {r['text']}"
+            right = f"  {r['right']:>5} {age:>4}"
+            room = BRIEF_WIDTH - len(right)
+            line = line if len(line) <= room else line[: room - 1] + "…"
+            print(f"{line:<{room}}{right}")
+
+
+# --- inbox: ATC -> agent messages in git (design: atc/workflow-design/agent-inbox.md) -------------
+
+APPEND_TO = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z @([A-Za-z][\w.-]*):\s*(.*)$")
+INBOX_DAYS = 14
+
+
+def cmd_tell(args):
+    """A note addressed to an agent: `To: NAME` under Status, in TOPIC (default: its claim's, else atc)."""
+    topic = args.topic
+    if not topic:
+        claims = [ref for ref, (a, _) in read_claims().items() if a.lower() == args.name.lower()]
+        m = REF.match(claims[0]) if claims else None
+        topic = m[1] if m else "atc"
+    args.topic, args.status = topic, "open"
+    args.fields = [("Kind", "request")] if args.request else []
+    args.fields.append(("To", args.name))
+    cmd_note(args)
+
+
+def inbox_messages(name, since, until):
+    """Messages to NAME in since..until: notes with To: NAME, appends starting @NAME:."""
+    me = name.lower()
+    out = []
+    for ev in events(since, until, after=now() - timedelta(days=INBOX_DAYS) if since is None else None):
+        if ev["kind"] not in ("note", "append") or ev["agent"].lower() == me:
+            continue
+        m = REF.match(ev["ref"])
+        if not m:
+            continue
+        diff = git("show", "--format=", "-U0", ev["sha"], "--", f"{m[1]}/TODO.md").stdout
+        added = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
+        msg = None
+        if ev["kind"] == "note":
+            to = next((x[4:] for x in added if x.startswith("To: ")), "")
+            if me in {t.strip().lower() for t in to.split(",")}:
+                body = added[added.index(f"To: {to}") + 1 :]
+                msg = "\n".join(body).strip()
+        else:
+            for x in added:
+                if (a := APPEND_TO.match(x)) and a[1].lower() == me:
+                    msg = a[2]
+        if msg is not None:
+            out.append(
+                {
+                    "sha": ev["sha"],
+                    "time": ev["time"],
+                    "from": ev["agent"],
+                    "kind": ev["kind"],
+                    "ref": ev["ref"],
+                    "text": msg,
+                }
+            )
+    return out
+
+
+def cmd_inbox(args):
+    require_repo()
+    name = args.name
+    if args.pending:
+        msgs = inbox_messages(name, None, head())
+        answered = {}
+        for ev in events(None, head(), after=now() - timedelta(days=INBOX_DAYS)):
+            if ev["agent"].lower() == name.lower():
+                answered[ev["ref"]] = ev["time"]
+        msgs = [m for m in msgs if answered.get(m["ref"], "") <= m["time"]]
+        show_inbox(msgs, args)
+        return
+    cur = cursor_path(args.cursor or f"inbox-{name}")
+    since = cur.read_text().strip() if cur.exists() else None
+    if since is None:
+        since = head()  # a new inbox starts now, not at the beginning of history
+        save_cursor(cur, since)
+    try:
+        while True:
+            top = head()
+            msgs = inbox_messages(name, since, top) if top != since else []
+            if top != since:
+                since = top
+                save_cursor(cur, since)
+            if msgs or not args.wait:
+                show_inbox(msgs, args)
+                return
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def show_inbox(msgs, args):
+    for m in msgs:
+        print(json.dumps(m) if args.json else f"{m['time']}  {m['from']} -> {args.name}  {m['ref']}\n    {m['text']}")
+    sys.stdout.flush()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="atc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("ready")
+    r.add_argument("-p", type=int, default=1, help="lowest priority to show (default 1)")
+    r.add_argument("--all", action="store_true", help="also show claimed, blocked, closed and unmatched items")
+    sub.add_parser("check")
+
+    def writer(name, *pos):
+        c = sub.add_parser(name)
+        for a, kw in pos:
+            c.add_argument(a, **kw)
+        c.add_argument("--as", dest="as_")
+        return c
+
+    for op in ("claim", "release"):
+        writer(op, ("ref", {}))
+    for op in ("done", "drop"):
+        writer(op, ("ref", {}), ("why", {"nargs": "+"}))
+    writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
+    bare = {"action": "store_true", "dest": "allow_bare", "help": "allow bare <repo>#<n> refs"}
+    writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
+    sub.choices["note"].add_argument("--allow-bare", **bare)
+    writer("create", ("topic", {}))
+    writer("append", ("ref", {}), ("text", {"nargs": "*"})).add_argument("--allow-bare", **bare)
+    cm = writer("commit", ("paths", {"nargs": "+", "metavar": "PATH"}))
+    cm.add_argument("-m", required=True)
+    cm.add_argument("--allow-bare", **bare)
+    lg = sub.add_parser("log")
+    lg.add_argument("--cursor", help="remember the last event seen under this name")
+    lg.add_argument("--now", action="store_true", help="skip what came before; with --cursor, move it to now")
+    lg.add_argument("--wait", action="store_true", help="block until there is a new event, print, exit")
+    lg.add_argument("--follow", action="store_true", help="like --wait, but keep going")
+    form = lg.add_mutually_exclusive_group()
+    form.add_argument("--json", action="store_true", help="one JSON object per event")
+    form.add_argument("--brief", "--oneline", action="store_true", help=f"one line of at most {BRIEF_WIDTH} columns")
+    tp = sub.add_parser("topics")
+    tp.add_argument("--json", action="store_true", help="one JSON object per topic")
+    tp.add_argument("--follow", action="store_true", help="print the list again whenever it changes")
+    for op in ("pin", "mute"):
+        c = sub.add_parser(op)
+        c.add_argument("topic")
+        c.add_argument(
+            "span", nargs="?" if op == "pin" else None, help=", ".join(PIN_DAYS if op == "pin" else MUTE_HOURS)
+        )
+        c.add_argument("--as", dest="as_")
+    sub.add_parser("hide").add_argument("topic")
+    sub.choices["hide"].add_argument("--as", dest="as_")
+    for op in ("unpin", "unmute"):
+        c = sub.add_parser(op)
+        c.add_argument("topic")
+        c.add_argument("--why", help="kept for a day, for the view to show")
+        c.add_argument("--as", dest="as_")
+    sub.add_parser("attention").add_argument("--json", action="store_true")
+    writer("archive", ("topic", {})).add_argument(
+        "--name", help="'<date> - <domain> - <title>'; asked for at a terminal"
+    )
+    writer("unarchive", ("name", {}))
+    tl = writer("tell", ("name", {}), ("title", {}))
+    tl.add_argument("--topic", help="where the note goes (default: the topic of NAME's claim, else atc)")
+    tl.add_argument("--request", action="store_true", help="Kind: request (something to do)")
+    tl.add_argument("--allow-bare", **bare)
+    sl = writer("slug", ("refs", {"nargs": "*", "metavar": "REF"}))
+    sl.add_argument("--link", action="store_true", help="[<repo>#<n>--<slug>](https://github.com/...) form")
+    sl.add_argument("--json", action="store_true")
+    sl.add_argument("--fix", action="store_true", help="rewrite refs in the PATHs (or - for stdin to stdout)")
+    sl.add_argument("--open", action="store_true", help="with --fix: only refs to issues/PRs open on GitHub")
+    sl.add_argument("--backfill", action="store_true", help="give every number in the notes a slug")
+    sl.add_argument(
+        "--check-links", action="store_true", help="exit 1 if a ref in PATHs (or -) is not a link (synced text)"
+    )
+    sl.add_argument("--dashes", action="store_true", help="rewrite <repo>#<n>-<slug> as <repo>#<n>--<slug> in PATHs")
+    sl.add_argument("--dry-run", action="store_true", help="with --backfill: count, fetch nothing")
+    ib = sub.add_parser("inbox")
+    ib.add_argument("name")
+    ib.add_argument("--cursor", help="default inbox-NAME")
+    ib.add_argument("--wait", action="store_true", help="block until there is a message")
+    ib.add_argument(
+        "--pending", action="store_true", help="messages of the last 14 days with no later event by NAME on that entry"
+    )
+    ib.add_argument("--json", action="store_true")
+    bp = sub.add_parser("branches")
+    bp.add_argument("repos", nargs="*", metavar="REPO", help=f"short names under {SRC} (default: those with local/)")
+    bp.add_argument("--json", action="store_true")
+    ag = sub.add_parser("agents")
+    ag.add_argument("--json", action="store_true", help="one JSON object per agent")
+    ag.add_argument("--all", action="store_true", help="also done agents and idle ones with no event today")
+    sp = sub.add_parser("spaces")
+    sp.add_argument("action", choices=["sync"])
+    sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
+    args = ap.parse_args()
+    if args.cmd == "ready":
+        cmd_ready(args)
+    elif args.cmd == "check":
+        cmd_check(args)
+    elif args.cmd in ("claim", "release"):
+        cmd_claim(args, args.cmd)
+    elif args.cmd in ("done", "drop", "block"):
+        cmd_status(args)
+    elif args.cmd == "note":
+        cmd_note(args)
+    elif args.cmd == "create":
+        cmd_create(args)
+    elif args.cmd == "append":
+        cmd_append(args)
+    elif args.cmd == "commit":
+        cmd_commit(args)
+    elif args.cmd == "log":
+        cmd_log(args)
+    elif args.cmd == "topics":
+        cmd_topics(args)
+    elif args.cmd in ("pin", "mute", "hide"):
+        cmd_attention_set(args)
+    elif args.cmd in ("unpin", "unmute"):
+        cmd_attention_clear(args)
+    elif args.cmd == "archive":
+        cmd_archive(args)
+    elif args.cmd == "unarchive":
+        cmd_unarchive(args)
+    elif args.cmd == "tell":
+        cmd_tell(args)
+    elif args.cmd == "inbox":
+        cmd_inbox(args)
+    elif args.cmd == "branches":
+        cmd_branches(args)
+    elif args.cmd == "slug":
+        cmd_slug(args)
+    elif args.cmd == "spaces":
+        cmd_spaces(args)
+    elif args.cmd == "agents":
+        cmd_agents(args)
+    else:
+        cmd_attention(args)
+
+
+if __name__ == "__main__":
+    main()

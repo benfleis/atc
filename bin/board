@@ -1,0 +1,1057 @@
+#!/usr/bin/env -S python3 -I
+"""Board pull for the workflow (DESIGN.md §7 in state/tasks/atc/workflow-design): the owner's
+GitHub issues, from every source in board/sources.toml, as one card file per issue.
+
+  board pull [--source NAME]... [--sources FILE] [--max-items N]
+  board pull --dry-run [--out DIR] [--source NAME]... [--sources FILE]
+  board sources [--sources FILE]            print the sources as read
+  board plan [--sources FILE]               write board/outbox/plan.json: the GitHub operations
+                                            that take workboard's card changes upward
+  board changes [--json] [--card PATH]... [--diff]
+  board seen (--card PATH... | --all) [--inbox]
+                                            per card since last seen: incoming, outgoing,
+                                            pending/conflict, unseen (offline; bin/board_changes.py)
+
+Per source (sources.toml): its scope searches, and for a source with `follow = true` the
+children of its ownership issues and epics (sub-issues, and same-repo issues named in their
+bodies that are on the source's project). Inbox searches list issues not in the cards.
+
+Without --dry-run: per source, commit its cards as the source as last seen on the branch
+remote/<owner>/<repo> of the task-notes repo (plumbing: temporary index, commit-tree,
+update-ref; nothing checked out, nothing pushed), then merge that branch into the long-running
+branch `workboard` in its own worktree ($BOARD_WORKTREE, default /opt/workspace/state/workboard).
+main is never touched. A merge conflict is aborted and reported, and stays pending; resolving it
+is the owner's.
+
+--dry-run: write the cards under DIR/board/ and print; nothing else.
+
+Layout (under board/): <owner>/<repo>/issue-<N>--<slug>.md for an issue; local/<slug>.md for a
+card with no issue yet. The slug is fixed when the card is first written. Every GitHub object
+gets its own file; a mirrored issue (`- **Source:** owner/repo#N` in its body, as the org's
+mirror bots write) gets a `Mirror-of:` header.
+
+This script never sees a token: every GitHub read is a call to the source's read-only reader
+(gh-benfleis-ro, or gh-<account>-ro, the same guard under another name).
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+HERE = Path(__file__).resolve().parent
+TASKS = Path(os.environ.get("TASKS_DIR", "/opt/workspace/state/tasks"))
+WORKTREE = Path(os.environ.get("BOARD_WORKTREE", "/opt/workspace/state/workboard"))
+AGENT = os.environ.get("TASKS_AGENT", "WORKBOARD")
+BRANCH = "workboard"
+DEFAULT_OUT = Path("/opt/workspace/src/scratchpad/workflow-design/pull-dry-run")
+PARENT_TYPES = {"Project", "Component", "Epic"}
+OWNERSHIP = {"Project", "Component"}
+TYPE_ORDER = {"Project": 0, "Component": 1, "Epic": 2, "Proposal": 3, None: 4}
+READERS = {"gh-benfleis-ro", "gh-benomatic42-ro"}  # read-only guards only
+PUSH = {"owner", "bot"}
+# writer -> the push policy it implies. sync-state posts through the writer; the pull never does.
+WRITERS = {"laptop:gh": "owner", "gh-benomatic42": "bot"}
+VISIBILITY = {"org", "public", "private"}
+
+
+# ---------------------------------------------------------------- sources
+
+
+@dataclass
+class Source:
+    name: str
+    repo: str
+    reader: str
+    writer: str
+    visibility: str
+    push: str
+    scope: list
+    project: tuple | None = None
+    follow: bool = False
+    fields: list = field(default_factory=list)
+    inbox: list = field(default_factory=list)
+
+    @property
+    def mirror(self) -> str:
+        return f"refs/heads/remote/{self.repo}"
+
+
+def load_sources(path: Path, user: str | None = None) -> list:
+    if tomllib is None:
+        raise RuntimeError("needs Python 3.11+ (tomllib)")
+    try:
+        data = tomllib.loads(path.read_text())
+    except FileNotFoundError:
+        raise RuntimeError(f"no sources file {path}") from None
+    user = user or data.get("user", "benfleis")
+    out, names = [], set()
+    for raw in data.get("source", []):
+        name = raw.get("name")
+        raw = {"reader": data.get("reader"), **raw}  # top-level reader = the default for every source
+        missing = [k for k in ("name", "repo", "reader", "writer", "visibility", "push", "scope") if not raw.get(k)]
+        if missing:
+            raise RuntimeError(f"source {name or '?'}: missing {', '.join(missing)}")
+        if name in names:
+            raise RuntimeError(f"source {name}: name used twice")
+        names.add(name)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", raw["repo"]):
+            raise RuntimeError(f"source {name}: repo is not OWNER/REPO")
+        if raw["reader"] not in READERS:
+            raise RuntimeError(f"source {name}: reader must be one of {sorted(READERS)} (read-only guards)")
+        if raw["push"] not in PUSH:
+            raise RuntimeError(f"source {name}: push must be one of {sorted(PUSH)}")
+        if raw["writer"] not in WRITERS:
+            raise RuntimeError(f"source {name}: writer must be one of {sorted(WRITERS)}")
+        if WRITERS[raw["writer"]] != raw["push"]:
+            raise RuntimeError(f"source {name}: writer {raw['writer']} does not match push = {raw['push']}")
+        if raw["visibility"] not in VISIBILITY:
+            raise RuntimeError(f"source {name}: visibility must be one of {sorted(VISIBILITY)}")
+        project = None
+        if raw.get("project"):
+            m = re.fullmatch(r"([\w-]+)/(\d+)", raw["project"])
+            if not m:
+                raise RuntimeError(f"source {name}: project is not ORG/NUMBER")
+            project = (m.group(1), int(m.group(2)))
+
+        def sub(qs):
+            return [q.replace("{user}", user) for q in qs]
+
+        out.append(
+            Source(
+                name=name,
+                repo=raw["repo"],
+                reader=raw["reader"],
+                writer=raw["writer"],
+                visibility=raw["visibility"],
+                push=raw["push"],
+                scope=sub(raw["scope"]),
+                project=project,
+                follow=bool(raw.get("follow", False)),
+                fields=list(raw.get("fields", [])),
+                inbox=sub(raw.get("inbox", [])),
+            )
+        )
+    return out
+
+
+def ro(reader: str, *args):
+    """One call to a read-only reader; returns its JSON. Replaced in tests."""
+    if reader not in READERS:
+        raise RuntimeError(f"not a read-only reader: {reader}")
+    r = subprocess.run([str(HERE / reader), *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"{reader} {' '.join(args)}: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- refs in bodies
+
+_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(issues|pull)/(\d+)")
+_SHORT = re.compile(r"(?<![\w/#])([\w.-]+/[\w.-]+)?#(\d+)\b")
+_SOURCE_LINE = re.compile(r"^\s*[-*]\s*\*\*Source:\*\*\s*([\w.-]+/[\w.-]+)#(\d+)", re.MULTILINE)
+
+
+def body_refs(body: str, repo: str):
+    """Issue/PR refs in a body: [(repo, number, kind)], kind 'issue', 'pull' or 'ref' (unknown)."""
+    body = body or ""
+    out = []
+    text = _LINK.sub(lambda m: " " + m.group(2) + " ", body)  # link text dropped: the URL decides
+    for m in _URL.finditer(text):
+        out.append((m.group(1), int(m.group(3)), "pull" if m.group(2) == "pull" else "issue"))
+    text = _URL.sub(" ", text)
+    for m in _SHORT.finditer(text):
+        out.append((m.group(1) or repo, int(m.group(2)), "ref"))
+    seen, uniq = set(), []
+    for r in out:
+        if (r[0], r[1]) not in seen:
+            seen.add((r[0], r[1]))
+            uniq.append(r)
+    return uniq
+
+
+def mirror_of(body: str):
+    m = _SOURCE_LINE.search(body or "")
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+# ---------------------------------------------------------------- cards
+
+_SLUG = re.compile(r"[^a-z0-9]+")
+
+
+def slug(title: str) -> str:
+    words = [w for w in _SLUG.sub(" ", title.lower()).split() if w][:5] or ["item"]
+    return "-".join(words)[:48].strip("-")
+
+
+def ref(repo: str, n: int) -> str:
+    return f"github:{repo}#{n}"
+
+
+def project_fields(src: Source, issue: dict) -> dict:
+    for p in issue.get("projects", []):
+        if src.project and (p["org"], p["number"]) == src.project:
+            return p["fields"]
+    return {}
+
+
+def field_value(src: Source, issue: dict, name: str):
+    f = project_fields(src, issue)
+    if name in f:
+        return f[name]
+    if name == "Milestone":
+        return (issue.get("milestone") or {}).get("title")
+    if name == "Labels":
+        return ", ".join(issue.get("labels") or []) or None
+    return None
+
+
+def on_project(src: Source, issue: dict) -> bool:
+    return any(src.project and (p["org"], p["number"]) == src.project for p in issue.get("projects", []))
+
+
+def render(src: Source, issue: dict, children: list, prs: list) -> str:
+    typ = (issue.get("issueType") or {}).get("name")
+    parent = issue.get("parent")
+    lines = [
+        f"# {issue['title']}",
+        "",
+        f"Type: {(typ or 'task').lower()}",
+        f"Board: {ref(src.repo, issue['number'])}",
+    ]
+    for name in src.fields:  # `Name?` = only when set
+        optional = name.endswith("?")
+        value = field_value(src, issue, name.rstrip("?"))
+        if value or not optional:
+            lines.append(f"{name.rstrip('?')}: {value or '-'}")
+    if issue.get("assignees"):
+        lines.append("Assignees: " + ", ".join(issue["assignees"]))
+    if parent:
+        lines.append(f"Parent: {ref(parent['repository']['nameWithOwner'], parent['number'])}")
+    mo = mirror_of(issue.get("body"))
+    if mo:
+        lines.append(f"Mirror-of: {ref(*mo)}")
+    if prs:
+        lines.append("PRs: " + ", ".join(ref(r, n) for r, n in prs))
+    lines.append(f"Updated: {issue['updatedAt']}   State: {issue['state'].lower()}")
+    lines += ["", "## tl;dr", "", card_tldr(issue.get("body")) or PLACEHOLDER_TLDR, ""]
+    if children:
+        lines += ["## Children", ""]
+        for c in children:
+            ctype = ((c.get("issueType") or {}).get("name") or "task").lower()
+            mark = "x" if c["state"] == "CLOSED" else " "
+            how = c.get("_how", "")
+            lines.append(f"- [{mark}] {ref(src.repo, c['number'])} ({ctype}{', ' + how if how else ''}) {c['title']}")
+        lines.append("")
+    lines += [
+        "## Board body",
+        "",
+        "<!-- remote: the issue body as last pulled; the owner's section goes between",
+        "     atc:card markers once sync-state writes them -->",
+        "",
+        (issue.get("body") or "(empty)").rstrip(),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+PLACEHOLDER_TLDR = "(local; written by the owner or the agents)"
+CARD_MARK = "<!-- atc:card {} -->"
+_MARK = re.compile(r"<!-- atc:card (local/[\w.-]+) -->")
+SECTION_START, SECTION_END = "<!-- atc:card -->", "<!-- /atc:card -->"
+
+
+def card_tldr(body: str) -> str:
+    """The card's tl;dr as sync-state put it on GitHub: the atc:card section of an existing issue,
+    or the text above the marker of an issue it created. Empty if neither."""
+    body = body or ""
+    if SECTION_START in body and SECTION_END in body:
+        text = body.split(SECTION_START, 1)[1].split(SECTION_END, 1)[0].strip()
+        return re.sub(r"^### Summary\s*", "", text).strip()
+    m = _MARK.search(body)
+    return body[: m.start()].strip() if m else ""
+
+
+def landed_from(body: str):
+    """local/<slug> if this issue was created from a local card."""
+    m = _MARK.search(body or "")
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------- pull
+
+
+def search(src: Source, query: str, limit: int = 500):
+    return ro(src.reader, "search", f"repo:{src.repo} {query}", "--max", str(limit))
+
+
+def pull(src: Source, max_items: int, workers: int = 4):
+    why = {}
+    for q in src.scope:
+        for s in search(src, q, 200):
+            if "pull_request" not in s:  # PRs are refs, not cards
+                why.setdefault(s["number"], q)
+    issues, queue = {}, list(why)
+    with ThreadPoolExecutor(workers) as pool:
+        while queue and len(issues) < max_items:
+            batch = [n for n in dict.fromkeys(queue) if n not in issues][: max_items - len(issues)]
+            queue = []
+            for n, issue in zip(batch, pool.map(lambda n: ro(src.reader, "issue-fields", src.repo, str(n)), batch)):
+                issues[n] = issue
+                if not src.follow:
+                    continue
+                # sub-issues of any card are cards too (a task created under a task stays in scope)
+                for c in issue["subIssues"]:
+                    if c["repository"]["nameWithOwner"] == src.repo and c["number"] not in issues:
+                        queue.append(c["number"])
+                        why.setdefault(c["number"], f"sub-issue of #{n}")
+                if (issue.get("issueType") or {}).get("name") in PARENT_TYPES and issue["state"] == "OPEN":
+                    for r, m, kind in body_refs(issue.get("body"), src.repo):
+                        if r == src.repo and kind != "pull" and m not in issues:
+                            queue.append(m)
+                            why.setdefault(m, f"named in #{n}")
+    # A body ref is a child only if its target is on the source's project: a bare `#309` meant as
+    # duckdb-delta#309 links to an unrelated internal issue on GitHub too.
+    dropped = {n: why[n] for n, i in issues.items() if why.get(n, "").startswith("named in") and not on_project(src, i)}
+    for n in dropped:
+        del issues[n]
+    inbox = []
+    for q in src.inbox:
+        for i in search(src, q):
+            if i["number"] not in issues and i["number"] not in {x["number"] for x in inbox}:
+                inbox.append(i)
+    return issues, why, inbox, dropped
+
+
+def children_of(src: Source, issue: dict, issues: dict):
+    out, seen = [], set()
+    for c in issue["subIssues"]:
+        if c["repository"]["nameWithOwner"] == src.repo:
+            out.append({**c, "_how": "sub-issue"})
+            seen.add(c["number"])
+    if (issue.get("issueType") or {}).get("name") in PARENT_TYPES:
+        for r, m, kind in body_refs(issue.get("body"), src.repo):
+            if r == src.repo and kind != "pull" and m not in seen and m in issues:
+                c = issues[m]
+                if (c.get("issueType") or {}).get("name") in OWNERSHIP:
+                    continue  # an ownership issue named in a body is a relation, not a child
+                out.append(
+                    {
+                        "number": m,
+                        "title": c["title"],
+                        "state": c["state"],
+                        "issueType": c.get("issueType"),
+                        "_how": "named in body",
+                    }
+                )
+                seen.add(m)
+    return out
+
+
+def prs_of(src: Source, issue: dict):
+    refs = body_refs(issue.get("body"), src.repo)
+    return [(r, n) for r, n, kind in refs if kind == "pull" or (kind == "ref" and r != src.repo)]
+
+
+# ---------------------------------------------------------------- git
+
+
+def git(*args, env=None, cwd=None, check=True, input=None):
+    r = subprocess.run(
+        ["git", "-C", str(cwd or TASKS), *args],
+        capture_output=True,
+        text=True,
+        input=input,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.strip()
+
+
+def ref_exists(name: str) -> bool:
+    r = subprocess.run(["git", "-C", str(TASKS), "show-ref", "--verify", "--quiet", name], check=False)
+    return r.returncode == 0
+
+
+def existing_paths(src: Source) -> dict:
+    """Issue number -> path already used on the source's mirror (slugs stay as first written)."""
+    out = {}
+    if ref_exists(src.mirror):
+        for path in git("ls-tree", "-r", "--name-only", src.mirror).splitlines():
+            m = re.match(rf"board/{re.escape(src.repo)}/issue-(\d+)--.*\.md$", path)
+            if m:
+                out[int(m.group(1))] = path
+    return out
+
+
+def record_mirror(src: Source, files: dict, count: int):
+    """Commit {path: text} as the source's next mirror commit; its sha, or None if unchanged."""
+    parent = git("rev-parse", src.mirror) if ref_exists(src.mirror) else None
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("read-tree", "--empty", env=env)
+        for path, text in sorted(files.items()):
+            blob = git("hash-object", "-w", "--stdin", input=text)
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+        tree = git("write-tree", env=env)
+    if parent and git("rev-parse", parent + "^{tree}") == tree:
+        return None
+    what = f"{src.repo}" + (f" (project {src.project[0]}/{src.project[1]})" if src.project else "")
+    msg = f"board: {what} as last seen ({count} items)\n\nAgent: {AGENT}"
+    commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", msg)
+    git("update-ref", src.mirror, commit, parent or "")  # fails if someone moved it meanwhile
+    return commit
+
+
+def ensure_worktree() -> None:
+    if (WORKTREE / ".git").exists():
+        return
+    if not ref_exists(f"refs/heads/{BRANCH}"):
+        git("branch", BRANCH, "main")
+    git("worktree", "add", str(WORKTREE), BRANCH)
+
+
+def merged_already(src: Source) -> bool:
+    """True if workboard already holds the source's mirror tip (no news, nothing pending)."""
+    if not (WORKTREE / ".git").exists() or not ref_exists(src.mirror):
+        return False
+    r = subprocess.run(["git", "-C", str(TASKS), "merge-base", "--is-ancestor", src.mirror, BRANCH], check=False)
+    return r.returncode == 0
+
+
+def merge_mirror(src: Source, count: int, landed: set = frozenset()) -> int:
+    """Merge the source's mirror into workboard. `landed`: card paths a plan just pushed; a
+    conflict inside them takes GitHub's side (it is the result of that push). Any other conflict
+    aborts the merge."""
+    ensure_worktree()
+    if git("status", "--porcelain", cwd=WORKTREE):
+        raise RuntimeError(f"{WORKTREE} has uncommitted changes; commit or stash them first")
+    msg = f"chore(board): merge the pull of {src.repo} ({count} items)\n\nAgent: {AGENT}"
+    r = subprocess.run(
+        ["git", "-C", str(WORKTREE), "merge", "--no-ff", "--allow-unrelated-histories", "-m", msg, src.mirror],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode == 0:
+        print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {src.mirror} into {BRANCH}")
+        return 0
+    conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=WORKTREE, check=False)
+    if conflicts and set(conflicts.splitlines()) <= set(landed):
+        for f in conflicts.splitlines():
+            git("checkout", "--theirs", "--", f, cwd=WORKTREE)
+            git("add", "--", f, cwd=WORKTREE)
+        git("commit", "-q", "--no-edit", cwd=WORKTREE)
+        print(
+            f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {src.mirror} into {BRANCH}; "
+            f"GitHub's side kept for the pushed cards: {', '.join(conflicts.splitlines())}"
+        )
+        return 0
+    git("merge", "--abort", cwd=WORKTREE, check=False)
+    print(f"board: merge of {src.mirror} into {BRANCH} conflicts; aborted, nothing changed:", file=sys.stderr)
+    for f in conflicts.splitlines():
+        print(f"  {f}", file=sys.stderr)
+    return 3
+
+
+def ingest_landed(src: Source) -> None:
+    """Local cards whose issue now exists (its body carries the card's marker) are replaced by the
+    issue's card: the local file goes, `local:<slug>` refs become the issue's ref."""
+    moved = {}
+    for path in git("ls-files", f"board/{src.repo}", cwd=WORKTREE).splitlines():
+        text = (WORKTREE / path).read_text()
+        m = re.search(r"^Board: (github:\S+)$", text, re.MULTILINE)
+        name = landed_from(text)
+        if m and name and (WORKTREE / "board" / f"{name}.md").exists():
+            moved[name] = m.group(1)
+    if not moved:
+        return
+    for name in moved:
+        git("rm", "-q", "--", f"board/{name}.md", cwd=WORKTREE)
+    for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
+        p = WORKTREE / path
+        if not path.endswith(".md") or not p.exists():
+            continue
+        text = p.read_text()
+        new = re.sub(r"\blocal:(?:local/)?([\w.-]+)", lambda m: moved.get("local/" + m.group(1), m.group(0)), text)
+        if new != text:
+            p.write_text(new)
+            git("add", "--", path, cwd=WORKTREE)
+    landed = ", ".join(f"{k} -> {v}" for k, v in sorted(moved.items()))
+    git("commit", "-q", "-m", f"board: local cards landed: {landed}\n\nAgent: {AGENT}", cwd=WORKTREE)
+    print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} {landed}")
+
+
+# ---------------------------------------------------------------- plan (upward)
+#
+# The plan is the whole interface to the owner's laptop: a list of plain `gh` commands, each
+# with a reason, that config/atc/bin/sync-state shows and runs with his token. Everything clever
+# happens here, on the box; sync-state only checks the commands against a short allowlist.
+
+CARD_HEAD = re.compile(r"^([A-Z][\w-]*): (.*)$")
+
+
+def parse_card(text: str) -> dict:
+    lines = text.splitlines()
+    title = lines[0][2:].strip() if lines and lines[0].startswith("# ") else ""
+    head, i = {}, 1
+    while i < len(lines) and not lines[i].startswith("## "):
+        m = CARD_HEAD.match(lines[i])
+        if m:
+            head[m.group(1)] = m.group(2).strip()
+        i += 1
+    sections, name, buf = {}, None, []
+    for line in lines[i:]:
+        # `## Board body` is always last and holds the issue body whole, `## ` headings included
+        if line.startswith("## ") and name != "Board body":
+            if name:
+                sections[name] = "\n".join(buf).strip()
+            name, buf = line[3:].strip(), []
+        else:
+            buf.append(line)
+    if name:
+        sections[name] = "\n".join(buf).strip()
+    return {"title": title, "head": head, "sections": sections}
+
+
+def gh_ref(value: str):
+    m = re.fullmatch(r"github:([\w.-]+/[\w.-]+)#(\d+)", value or "")
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def children_refs(card: dict) -> list:
+    out = []
+    for line in card["sections"].get("Children", "").splitlines():
+        m = re.match(r"- \[[ x]\] (github:[\w./-]+#\d+|local:[\w.-]+) \(([^)]*)\)", line)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def body_sha(body: str) -> str:
+    import hashlib
+
+    return hashlib.sha256((body or "").rstrip().encode()).hexdigest()
+
+
+def with_section(body: str, tldr: str) -> str:
+    section = f"{SECTION_START}\n### Summary\n\n{tldr}\n{SECTION_END}"
+    body = (body or "").rstrip()
+    if SECTION_START in body and SECTION_END in body:
+        pre, rest = body.split(SECTION_START, 1)
+        post = rest.split(SECTION_END, 1)[1]
+        return f"{pre}{section}{post}".rstrip()
+    m = _MARK.search(body)
+    if m:  # created from a local card: the old tl;dr above the marker is replaced
+        return f"{section}\n\n{body[m.start() :]}".rstrip()
+    return f"{section}\n\n{body}".rstrip()
+
+
+def project_ids(src: Source) -> dict:
+    org, n = src.project
+    data = ro(src.reader, "project-fields", org, str(n))
+    fields = {f["name"]: f for f in data["fields"]["nodes"] if f.get("name")}
+    return {"id": data["id"], "title": data.get("title"), "fields": fields}
+
+
+PROJECT_SET = ("Status", "Subdomain", "Customer")  # single-select project fields sync-state may set
+MANUAL = {  # not set by the plan: by hand, with why
+    "Priority": "org issue field, not settable through the project",
+}
+
+
+def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: dict | None = None) -> tuple:
+    """(ops, manual, notes) for one source. cards/mirror: path -> text; blobs: path -> git blob id
+    of the committed card, which the laptop reads the body from (the plan carries no content)."""
+    ops, manual, notes = [], [], []
+    R = src.repo
+
+    current = [None]  # the card path the next ops belong to
+
+    def op(why, *argv, body=None, capture=None, expect=None):
+        o = {"why": why, "gh": list(argv), "card": current[0]}
+        if body is not None:
+            o["body"] = {"card": current[0], "blob": (blobs or {}).get(current[0]), **body}
+        if capture:
+            o["capture"] = capture
+        if expect:
+            o["expect"] = expect
+        ops.append(o)
+
+    def set_fields(target, head, old_head, label):
+        close = False
+        for f in PROJECT_SET:
+            new, old = head.get(f), (old_head or {}).get(f)
+            if not new or new in ("-",) or new == old:
+                continue
+            if f == "Status" and new == "Done":
+                close = True  # last, after the other fields
+                continue
+            if proj and f in proj["fields"] and new not in [o["name"] for o in proj["fields"][f].get("options", [])]:
+                notes.append(f"{label}: {f} {new!r} is not an option on the board; skipped")
+                continue
+            op(
+                f"{label}: {f} {old or '-'} -> {new}",
+                "project",
+                "item-edit",
+                str(src.project[1]),
+                "--owner",
+                src.project[0],
+                "--url",
+                target,
+                "--field",
+                f,
+                "--value",
+                new,
+            )
+        for f, why in MANUAL.items():
+            new, old = head.get(f), (old_head or {}).get(f)
+            if new and new != "-" and new != old:
+                manual.append(f"{label}: set {f} to {new!r} by hand ({why})")
+        if close:
+            op(
+                f"{label}: Done = closed (the board moves it)",
+                "issue",
+                "close",
+                target,
+                "-R",
+                R,
+                "--reason",
+                "completed",
+            )
+
+    # 1. local cards that create an issue in this repo: `Board: new github:<repo>`. A card whose
+    # Parent is another local card is created after it, as its sub-issue ({local/<slug>} is filled
+    # in by sync-state); if that parent is not created in this plan, the card is held, with a note.
+    # `Board: held ...` cards are never created; they are listed in the notes.
+    local = {}
+    for path, text in sorted(cards.items()):
+        if not path.startswith("board/local/"):
+            continue
+        card = parse_card(text)
+        board_ref = card["head"].get("Board", "").split()
+        target_repo = (board_ref + ["", ""])[1].removeprefix("github:")
+        if target_repo != R:
+            continue
+        name = path[len("board/") : -len(".md")]  # local/<slug>
+        if board_ref[:1] == ["held"]:
+            why = card["head"]["Board"].split(None, 2)[2:]
+            notes.append(f"{name}: held{' ' + why[0] if why else ''}; not created")
+        elif board_ref[:1] == ["new"] and not card["sections"].get("tl;dr", "").strip():
+            notes.append(
+                f"{name}: held: no ## tl;dr (the issue body comes from it; put the text under ## tl;dr, "
+                "subsections as ###, or a long text under ## Body)"
+            )
+        elif board_ref[:1] == ["new"]:
+            local[name] = (path, card)
+    order, state = [], {}
+
+    def visit(name):  # parents before children; a cycle or a missing local parent holds the card
+        if state.get(name) == "done":
+            return True
+        if state.get(name) == "busy":
+            return False
+        state[name] = "busy"
+        lp = re.fullmatch(r"local:(?:local/)?([\w.-]+)", local[name][1]["head"].get("Parent", ""))
+        ok = True
+        if lp:
+            pname = "local/" + lp.group(1)
+            if pname not in local:
+                notes.append(
+                    f"{name}: held: its Parent {pname} is not created in this plan (held or missing); "
+                    "re-plan after it lands"
+                )
+                ok = False
+            elif not visit(pname):
+                notes.append(f"{name}: held: its Parent {pname} is held")
+                ok = False
+        state[name] = "done" if ok else "held"
+        if ok:
+            order.append(name)
+        return ok
+
+    for name in sorted(local):
+        visit(name)
+    for name in order:
+        path, card = local[name]
+        current[0] = path
+        ph = "{" + name + "}"
+        argv = ["issue", "create", "-R", R, "--title", card["title"], "--body-file", "-"]
+        typ = card["head"].get("Type", "task")
+        if typ not in ("task", "-"):
+            argv += ["--type", typ.capitalize()]
+        parent = gh_ref(card["head"].get("Parent", ""))
+        lp = re.fullmatch(r"local:(?:local/)?([\w.-]+)", card["head"].get("Parent", ""))
+        if parent and parent[0] == R:
+            argv += ["--parent", str(parent[1])]
+        elif lp:
+            argv += ["--parent", "{local/" + lp.group(1) + "}"]
+        for who in [a.strip() for a in card["head"].get("Assignees", "").split(",") if a.strip()]:
+            argv += ["--assignee", who]
+        ms = card["head"].get("Milestone", "-")
+        if ms != "-":
+            argv += ["--milestone", ms]
+        long = bool(card["sections"].get("Body"))  # a long body (e.g. a proposal) goes along whole
+        op(f"create {name}: {card['title']}", *argv, body={"mode": "new", "marker": name, "long": long}, capture=name)
+        if src.project:
+            # not `create --project`: the board's automation may add the issue first (it does for
+            # Epics), and then gh fails half way (seen: no type, no parent). sync-state treats
+            # "already exists" on item-add as done.
+            op(
+                f"{name}: add to project {src.project[0]}/{src.project[1]}",
+                "project",
+                "item-add",
+                str(src.project[1]),
+                "--owner",
+                src.project[0],
+                "--url",
+                ph,
+            )
+            set_fields(ph, card["head"], None, name)
+    # 2. existing issues whose card changed against the mirror
+    for path, text in sorted(cards.items()):
+        m = re.match(rf"board/{re.escape(R)}/issue-(\d+)--", path)
+        if not m or path not in mirror or text == mirror[path]:
+            continue
+        n = int(m.group(1))
+        current[0] = path
+        new, old = parse_card(text), parse_card(mirror[path])
+        label = f"#{n}"
+        url = f"https://github.com/{R}/issues/{n}"
+        if new["title"] and new["title"] != old["title"]:
+            op(f"{label}: title -> {new['title']}", "issue", "edit", str(n), "-R", R, "--title", new["title"])
+        if new["head"].get("Type") != old["head"].get("Type"):
+            op(
+                f"{label}: type {old['head'].get('Type')} -> {new['head'].get('Type')}",
+                "issue",
+                "edit",
+                str(n),
+                "-R",
+                R,
+                "--type",
+                new["head"]["Type"].capitalize(),
+            )
+        ms_new, ms_old = new["head"].get("Milestone", "-"), old["head"].get("Milestone", "-")
+        if ms_new != ms_old:
+            if ms_new == "-":
+                manual.append(f"{label}: remove milestone {ms_old!r} by hand")
+            else:
+                op(f"{label}: milestone {ms_old} -> {ms_new}", "issue", "edit", str(n), "-R", R, "--milestone", ms_new)
+        olda = {a.strip() for a in old["head"].get("Assignees", "").split(",") if a.strip()}
+        for who in [a.strip() for a in new["head"].get("Assignees", "").split(",") if a.strip()]:
+            if who not in olda:
+                op(f"{label}: assign {who}", "issue", "edit", str(n), "-R", R, "--add-assignee", who)
+        if src.project:
+            set_fields(url, new["head"], old["head"], label)
+        if new["head"].get("Parent") != old["head"].get("Parent"):
+            p_new = gh_ref(new["head"].get("Parent", ""))
+            if new["head"].get("Type") == "epic":
+                notes.append(
+                    f"{label}: parent -> {new['head'].get('Parent')}: an epic is referenced from its parent's "
+                    "body (the board's spec), not made a sub-issue; check that body names it"
+                )
+            elif p_new and p_new[0] == R:
+                op(f"{label}: parent -> #{p_new[1]}", "issue", "edit", str(n), "-R", R, "--parent", str(p_new[1]))
+        oldc = {c for c, _ in children_refs(old)}
+        for c, how in children_refs(new):
+            ref_ = gh_ref(c)
+            if c in oldc or "sub-issue" not in how:
+                continue
+            if ref_ and ref_[0] == R:
+                op(
+                    f"{label}: add sub-issue #{ref_[1]}",
+                    "issue",
+                    "edit",
+                    str(n),
+                    "-R",
+                    R,
+                    "--add-sub-issue",
+                    str(ref_[1]),
+                )
+            # local: children become sub-issues through their own create --parent
+        t_new, t_old = new["sections"].get("tl;dr", ""), old["sections"].get("tl;dr", "")
+        if t_new and t_new != t_old and t_new != PLACEHOLDER_TLDR:
+            remote = old["sections"].get("Board body", "")
+            remote = re.sub(r"^<!-- remote:.*?-->\s*", "", remote, flags=re.DOTALL)
+            remote = "" if remote == "(empty)" else remote
+            op(
+                f"{label}: body: put the card's tl;dr in the atc:card section (rest of the body unchanged)",
+                "issue",
+                "edit",
+                str(n),
+                "-R",
+                R,
+                "--body-file",
+                "-",
+                body={"mode": "splice"},
+                expect={"repo": R, "number": n, "body_sha256": body_sha(remote)},
+            )
+    return ops, manual, notes
+
+
+def link_check(cards: dict, ops: list) -> list:
+    """`atc slug --check-links` on the tl;dr of every card whose body the plan posts; its lines."""
+    out = []
+    for path in sorted({o["body"]["card"] for o in ops if "body" in o}):
+        tldr = parse_card(cards[path])["sections"].get("tl;dr", "")
+        p = subprocess.run(
+            [str(HERE / "atc"), "slug", "--check-links", "-"], input=tldr, capture_output=True, text=True, check=False
+        )
+        out += [f"{path} (tl;dr){line.removeprefix('-')}" for line in (p.stdout + p.stderr).splitlines()]
+    return out
+
+
+def cmd_plan(a) -> int:
+    sources = [s for s in load_sources(a.sources) if s.writer == "laptop:gh"]
+    dirty = [
+        line
+        for line in git("status", "--porcelain", "--", "board", cwd=WORKTREE).splitlines()
+        if not line[3:].startswith("board/outbox/")
+    ]
+    if dirty:
+        raise RuntimeError(
+            "plan: commit the card changes first (the plan refers to committed cards):\n  " + "\n  ".join(dirty)
+        )
+    blobs = {}
+    for line in git("ls-tree", "-r", "HEAD", "--", "board", cwd=WORKTREE).splitlines():
+        meta, path = line.split("\t", 1)
+        blobs[path] = meta.split()[2]
+    cards = {p: git("cat-file", "blob", b, cwd=WORKTREE) + "\n" for p, b in blobs.items() if p.endswith(".md")}
+    plan = {
+        "version": 2,
+        "workboard": git("rev-parse", "HEAD", cwd=WORKTREE),
+        "sources": {},
+        "ops": [],
+        "manual": [],
+        "notes": [],
+    }
+    for src in sources:
+        mirror = {}
+        if ref_exists(src.mirror):
+            plan["sources"][src.repo] = git("rev-parse", src.mirror)
+            for path in git("ls-tree", "-r", "--name-only", src.mirror).splitlines():
+                mirror[path] = git("show", f"{src.mirror}:{path}") + "\n"
+        mine = {p: t for p, t in cards.items() if p.startswith((f"board/{src.repo}/", "board/local/"))}
+        proj = project_ids(src) if src.project else None
+        ops, manual, notes = plan_ops(src, mine, mirror, proj, blobs)
+        plan["touches"] = sorted(set(plan.get("touches", [])) | {o["card"] for o in ops})
+        for o in ops:  # one step per card: sync-state asks once per step
+            o["step"] = o["card"]
+        plan["ops"] += ops
+        plan["manual"] += manual
+        plan["notes"] += notes
+    unlinked = link_check(cards, plan["ops"])
+    if unlinked:
+        raise RuntimeError(
+            "plan: a card's tl;dr goes to GitHub, so its refs must be links, "
+            "[<repo>#<n>--<slug>](https://github.com/...) (`atc slug --fix --link <card>` rewrites them; "
+            "commit, then plan again):\n  " + "\n  ".join(unlinked)
+        )
+    out = WORKTREE / "board" / "outbox" / "plan.json"
+    if not plan["ops"]:
+        for line in plan["manual"] + plan["notes"]:
+            print(f"{'by hand' if line in plan['manual'] else 'note'}: {line}")
+        print("# nothing to post; no plan.json written")
+        return 0
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(plan, indent=1) + "\n")
+    steps = list(dict.fromkeys(o["step"] for o in plan["ops"]))
+    print(f"# {len(steps)} steps, {len(plan['ops'])} commands -> {out.relative_to(WORKTREE)}\n")
+    for k, step in enumerate(steps, 1):
+        print(f"step {k}: {step}")
+        for i, o in enumerate(plan["ops"], 1):
+            if o["step"] == step:
+                body = f"  < body of {o['body']['card']} ({o['body']['mode']})" if "body" in o else ""
+                print(f"  {i:2}. {o['why']}\n      gh {' '.join(o['gh'])}{body}")
+    for m in plan["manual"]:
+        print(f"by hand: {m}")
+    for n in plan["notes"]:
+        print(f"note: {n}")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+
+def default_sources() -> Path:
+    return WORKTREE / "board" / "sources.toml"
+
+
+def show_tree(src: Source, issues: dict, kids: dict, paths: dict) -> None:
+    has_parent = {c["number"] for cs in kids.values() for c in cs if c["number"] in issues}
+    roots = [n for n in issues if n not in has_parent]
+    roots.sort(key=lambda n: (TYPE_ORDER.get((issues[n].get("issueType") or {}).get("name"), 4), n))
+    shown = set()
+
+    def show(n, depth):
+        i = issues[n]
+        typ = (i.get("issueType") or {}).get("name") or "task"
+        status = project_fields(src, i).get("Status") or i["state"].lower()
+        state = " [closed]" if i["state"] == "CLOSED" and status != "closed" else ""
+        again = " (above)" if n in shown else ""
+        name = paths[n].rsplit("/", 1)[1]
+        print(f"{'  ' * depth}- #{n} {typ}: {i['title'][:60]}  [{status}]{state}  {name}{again}")
+        if n in shown:
+            return
+        shown.add(n)
+        for c in kids[n]:
+            if c["number"] in issues:
+                show(c["number"], depth + 1)
+
+    for n in roots:
+        show(n, 0)
+
+
+def cmd_pull(a) -> int:
+    sources = load_sources(a.sources)
+    if a.source:
+        unknown = set(a.source) - {s.name for s in sources}
+        if unknown:
+            raise RuntimeError(f"unknown source(s): {', '.join(sorted(unknown))}")
+        sources = [s for s in sources if s.name in a.source]
+    if not a.dry_run and (WORKTREE / ".git").exists():
+        on = git("rev-parse", "--abbrev-ref", "HEAD", cwd=WORKTREE)
+        if on != BRANCH:
+            raise RuntimeError(f"{WORKTREE} is on {on}, not {BRANCH}; switch back before pulling")
+    worst, landed = 0, set()
+    plan_file = WORKTREE / "board" / "outbox" / "plan.json"
+    if a.landed:
+        if not plan_file.exists():
+            raise RuntimeError(f"--landed: no {plan_file}")
+        landed = set(json.loads(plan_file.read_text()).get("touches", []))
+    for src in sources:
+        issues, _why, inbox, dropped = pull(src, a.max_items)
+        known = {} if a.dry_run else existing_paths(src)
+        paths = {n: known.get(n) or f"board/{src.repo}/issue-{n}--{slug(issues[n]['title'])}.md" for n in issues}
+        kids = {n: children_of(src, i, issues) for n, i in issues.items()}
+        files = {paths[n]: render(src, issue, kids[n], prs_of(src, issue)) for n, issue in issues.items()}
+        if src.inbox:  # the inbox hits, for `board changes` (read from the mirror tip)
+            hits = [{"number": i["number"], "title": i["title"], "updated_at": i["updated_at"]} for i in inbox]
+            files[f"board/{src.repo}/inbox.json"] = json.dumps(sorted(hits, key=lambda h: h["number"]), indent=1) + "\n"
+
+        print(
+            f"## {src.name}: {src.repo} ({src.visibility}; read {src.reader}, write {src.writer}), {len(issues)} items\n"
+        )
+        if a.dry_run:
+            root = a.out / "board" / src.repo
+            if root.exists():
+                shutil.rmtree(root)
+            for path, text in files.items():
+                (a.out / path).parent.mkdir(parents=True, exist_ok=True)
+                (a.out / path).write_text(text)
+        elif not files and not ref_exists(src.mirror):
+            print(f"nothing in scope; no {src.mirror} yet")
+        else:
+            commit = record_mirror(src, files, len(issues))
+            print(f"{commit[:7]} {src.mirror}" if commit else f"no change on {src.mirror}")
+            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed)
+            if code == 0:
+                ingest_landed(src)
+            worst = max(worst, code)
+            print()
+        show_tree(src, issues, kids, paths)
+        if dropped:
+            print(f"\n### body refs not followed (not on the project; a bare #N links to {src.repo})\n")
+            for n, w in sorted(dropped.items()):
+                print(f"- #{n} {w}")
+        if src.inbox:
+            print(f"\n### inbox ({'; '.join(src.inbox)}), not in the cards: {len(inbox)}\n")
+            for i in sorted(inbox, key=lambda i: i["updated_at"], reverse=True):
+                print(f"- #{i['number']} {i['title'][:70]}  (updated {i['updated_at'][:10]})")
+        print()
+    if a.landed and worst == 0:
+        # landed means landed: every issue the plan creates must now exist (its card carries the marker)
+        plan = json.loads(plan_file.read_text())
+        made = {o["capture"] for o in plan["ops"] if o.get("capture")}
+        found = set()
+        for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
+            if path.endswith(".md") and not path.startswith("board/local/"):
+                name = landed_from((WORKTREE / path).read_text())
+                if name:
+                    found.add(name)
+        if made - found:
+            missing = ", ".join(sorted(made - found))
+            raise RuntimeError(
+                f"--landed: the plan has not landed (no issue yet for {missing}); "
+                "plan.json stays in outbox/. Did sync-state --run finish?"
+            )
+        done = plan_file.with_name(f"landed-{json.loads(plan_file.read_text())['workboard'][:7]}.json")
+        git("mv", "--", str(plan_file.relative_to(WORKTREE)), str(done.relative_to(WORKTREE)), cwd=WORKTREE)
+        git("commit", "-q", "-m", f"board: plan landed ({done.name})\n\nAgent: {AGENT}", cwd=WORKTREE)
+        print(f"plan landed: {done.relative_to(WORKTREE)}")
+    return worst
+
+
+def _changes():
+    """bin/board_changes.py (`board changes`, `board seen`), beside this script."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("board_changes", HERE / "board_changes.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("pull")
+    s.add_argument("--dry-run", action="store_true", help="cards to --out, nothing else")
+    s.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    s.add_argument("--source", action="append", help="pull only this source (repeatable)")
+    s.add_argument("--sources", type=Path, default=None)
+    s.add_argument("--max-items", type=int, default=150)
+    s.add_argument(
+        "--landed",
+        action="store_true",
+        help="the owner ran board/outbox/plan.json: its cards take GitHub's side on conflict",
+    )
+    s2 = sub.add_parser("sources")
+    s2.add_argument("--sources", type=Path, default=None)
+    s3 = sub.add_parser("plan")
+    s3.add_argument("--sources", type=Path, default=None)
+    changes = _changes()
+    changes.add_parsers(sub)
+    a = p.parse_args(argv)
+    a.sources = a.sources or default_sources()
+    try:
+        if a.cmd in ("changes", "seen"):
+            return changes.run(sys.modules[__name__], a)
+        if a.cmd == "sources":
+            for src in load_sources(a.sources):
+                print(json.dumps({**src.__dict__, "mirror": src.mirror}))
+            return 0
+        if a.cmd == "plan":
+            return cmd_plan(a)
+        return cmd_pull(a)
+    except RuntimeError as e:
+        print(f"board: {e}", file=sys.stderr)
+        return 1
+
+
+def run_main() -> int:
+    """main(), with the outcome as the last line (on stderr, so --json output stays JSON)."""
+    code = main()
+    what = " ".join(sys.argv[1:2]) or "board"
+    print(f"✅ board {what}: ok" if code == 0 else f"❌ board {what}: exit {code}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(run_main())

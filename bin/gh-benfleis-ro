@@ -1,0 +1,553 @@
+#!/usr/bin/env -S python3 -I
+"""Read the owner's GitHub board with his token; refuse every write, boards above all.
+
+  gh-benfleis-ro whoami                        the token's user and scopes; warns if it can write
+  gh-benfleis-ro project-fields ORG N          a ProjectV2's fields and their options
+  gh-benfleis-ro project-items ORG N [--max N] its items with their field values
+  gh-benfleis-ro issue OWNER/REPO N            one issue (body, labels, type, state)
+  gh-benfleis-ro comments OWNER/REPO N         its comments, all pages
+  gh-benfleis-ro sub-issues OWNER/REPO N       its sub-issues, all pages
+  gh-benfleis-ro search QUERY [--max N]        issue/PR search ('involves:benfleis updated:>=...')
+  gh-benfleis-ro issue-fields OWNER/REPO N     an issue with its type, parent, sub-issues and the
+                                               field values of every project it is on
+
+Defence in depth (the token may carry write scopes for now):
+1. No free requests: every request is built here, from the verbs above. GraphQL documents are
+   only the built-in query strings (exact match); no free query, no batching, no operationName.
+2. A second check on every request before it is sent: method GET, or POST to /graphql with a
+   built-in document that also passes a parsed check (no `mutation`/`subscription`, no
+   mutation-like field name such as addProjectV2ItemById, top level only `query`/`fragment`).
+3. Board paths: REST project paths (/orgs/*/projects*, /users/*/projects*, /projects/*) only
+   by GET (none is used today).
+4. Host fixed to api.github.com; redirects followed only for GET, only to that host;
+   pagination links checked the same way. No method-override headers.
+5. The token comes only from $GH_BENFLEIS_RO_TOKEN_FILE (per name: $GH_<ACCOUNT>_RO_TOKEN_FILE; default
+   $XDG_STATE_HOME/gh-benfleis-ro/token, i.e. ~/.local/state/...), read on each call, mode 0600,
+   owned by the user. Secrets live under ~/.local/state, not ~/.config, so configs can be
+   copied freely.
+   GH_TOKEN / GITHUB_TOKEN are never read; no gh, git or other process is started.
+6. Every request is logged to $ATC_STATE_DIR/gh-benfleis-ro.log (time, verb, method, URL,
+   status; never the token).
+
+Output: JSON on stdout. Exit 0 ok, 1 HTTP or other error, 2 refused.
+"""
+
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+# The same guard serves several accounts: run it under the account's name (a symlink), e.g.
+# gh-benomatic42-ro -> gh-benfleis-ro. The name picks the token file and the log.
+NAME = Path(__file__).name if Path(__file__).name.startswith("gh-") else "gh-benfleis-ro"
+API_HOST = "api.github.com"
+API = f"https://{API_HOST}"
+STATE_DIR = Path(os.environ.get("ATC_STATE_DIR", "/opt/workspace/state/atc"))
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+TOKEN_ENV = NAME.upper().replace("-", "_") + "_TOKEN_FILE"  # GH_BENFLEIS_RO_TOKEN_FILE, ...
+
+
+def _default_token_file() -> Path:
+    own = STATE_HOME / NAME / "token"
+    # gh-<account>-ro may share the account's one token file: ~/.local/state/gh-<account>/token
+    if not own.exists() and NAME.endswith("-ro"):
+        shared = STATE_HOME / NAME[: -len("-ro")] / "token"
+        if shared.exists():
+            return shared
+    return own
+
+
+TOKEN_FILE = Path(os.environ.get(TOKEN_ENV) or _default_token_file())
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ORG_RE = re.compile(r"^[A-Za-z0-9-]+$")
+
+# Classic scopes that can write something; `whoami` warns when the token has any.
+WRITE_SCOPES = re.compile(
+    r"^(repo|public_repo|repo:.*|project|write:.*|admin:.*|delete_repo|workflow|gist|user|codespace|delete:.*)$"
+)
+
+VERB = "?"  # set in main, for the log
+
+
+class Refused(Exception):
+    """A request this tool does not make (exit 2)."""
+
+
+# ---------------------------------------------------------------- built-in queries (the only GraphQL sent)
+
+_FIELD_NAME = "field { ... on ProjectV2FieldCommon { name } }"
+
+PROJECT_ITEMS = """
+query($org: String!, $n: Int!, $after: String) {
+  organization(login: $org) {
+    projectV2(number: $n) {
+      title
+      items(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          type
+          updatedAt
+          content {
+            __typename
+            ... on Issue { number title state url updatedAt repository { nameWithOwner }
+                           issueType { name } assignees(first: 10) { nodes { login } }
+                           labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } }
+            ... on PullRequest { number title state url updatedAt repository { nameWithOwner } }
+            ... on DraftIssue { title }
+          }
+          fieldValues(first: 30) {
+            nodes {
+              __typename
+              ... on ProjectV2ItemFieldSingleSelectValue { name FIELD }
+              ... on ProjectV2ItemFieldTextValue { text FIELD }
+              ... on ProjectV2ItemFieldDateValue { date FIELD }
+              ... on ProjectV2ItemFieldNumberValue { number FIELD }
+              ... on ProjectV2ItemFieldIterationValue { title FIELD }
+              ... on ProjectV2ItemFieldMilestoneValue { milestone { title } FIELD }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".replace("FIELD", _FIELD_NAME)
+
+PROJECT_FIELDS = """
+query($org: String!, $n: Int!) {
+  organization(login: $org) {
+    projectV2(number: $n) {
+      id
+      title
+      shortDescription
+      fields(first: 50) {
+        nodes {
+          __typename
+          ... on ProjectV2FieldCommon { id name dataType }
+          ... on ProjectV2SingleSelectField { options { id name } }
+          ... on ProjectV2IterationField { configuration { iterations { title startDate } } }
+        }
+      }
+    }
+  }
+}
+"""
+
+ISSUE_FIELDS = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      number title state stateReason url createdAt updatedAt closedAt body
+      author { login }
+      issueType { name }
+      assignees(first: 10) { nodes { login } }
+      labels(first: 30) { nodes { name } }
+      milestone { title dueOn }
+      parent { number title state repository { nameWithOwner } }
+      subIssues(first: 100) {
+        nodes { number title state updatedAt issueType { name } repository { nameWithOwner }
+                assignees(first: 5) { nodes { login } } }
+      }
+      projectItems(first: 10) {
+        nodes {
+          project { number title owner { ... on Organization { login } } }
+          fieldValues(first: 30) {
+            nodes {
+              __typename
+              ... on ProjectV2ItemFieldSingleSelectValue { name FIELD }
+              ... on ProjectV2ItemFieldTextValue { text FIELD }
+              ... on ProjectV2ItemFieldDateValue { date FIELD }
+              ... on ProjectV2ItemFieldNumberValue { number FIELD }
+              ... on ProjectV2ItemFieldIterationValue { title FIELD }
+              ... on ProjectV2ItemFieldMilestoneValue { milestone { title } FIELD }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".replace("FIELD", _FIELD_NAME)
+
+BUILTIN_QUERIES = {"project-items": PROJECT_ITEMS, "project-fields": PROJECT_FIELDS, "issue-fields": ISSUE_FIELDS}
+ALLOWED_VARIABLES = {
+    "org": str,
+    "n": int,
+    "after": (str, type(None)),
+    "owner": str,
+    "repo": str,
+    "number": int,
+}
+
+
+# ---------------------------------------------------------------- token, log
+
+
+def read_token(path: Path | None = None) -> str:
+    path = Path(path or TOKEN_FILE)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        raise Refused(f"no token file {path} (${TOKEN_ENV}); see GH-BENFLEIS-RO.md") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"{path} is not a regular file")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise Refused(f"{path} is readable by others (mode {stat.S_IMODE(st.st_mode):o}); chmod 600 it")
+    if st.st_uid != os.getuid():
+        raise Refused(f"{path} is not owned by this user")
+    token = path.read_text().strip()
+    if not token or any(c.isspace() for c in token):
+        raise Refused(f"{path} does not hold one token")
+    return token
+
+
+def log(method: str, url: str, status) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(STATE_DIR / f"{NAME}.log", "a") as f:
+            f.write(f"{stamp} {VERB} {method} {url} {status}\n")
+    except OSError:
+        pass  # the log is a courtesy; never fail a read on it
+
+
+# ---------------------------------------------------------------- the guard
+
+_STRING = re.compile(r'"""(?:.|\n)*?"""|"(?:\\.|[^"\\\n])*"')
+_COMMENT = re.compile(r"#[^\n]*")
+# Field names that look like mutations (verb + capital): addProjectV2ItemById,
+# updateProjectV2ItemFieldValue, deleteProjectV2Item, archiveProjectV2Item, ...
+# (`start` is listed by name only: `startDate` is a field of the iteration query.)
+_MUTATION_NAME = re.compile(
+    r"\b(add|update|delete|archive|unarchive|clear|create|copy|link|unlink|convert|mark|close|reopen|"
+    r"remove|set|transfer|pin|unpin|lock|unlock|merge|revert|dismiss|submit|request|resolve|unresolve|"
+    r"follow|unfollow|star|unstar|minimize|unminimize|move|enable|disable|approve|reject|accept|decline|"
+    r"cancel|rerun|regenerate|invite|abort|grant|revoke|import|verify|publish|unpublish|unmark)[A-Z_0-9]\w*"
+    r"|\bstart(Repository|Organization)Migration\b"
+)
+
+
+def check_graphql(doc: str) -> None:
+    """Refuse any document that is not purely read queries (second layer behind the allowlist)."""
+    no_strings = _STRING.sub('""', doc)
+    # comments still in: a commented-out mutation is refused too (safe side)
+    if re.search(r"\b(mutation|subscription)\b", no_strings, re.IGNORECASE):
+        raise Refused("GraphQL document holds a mutation or subscription")
+    m = _MUTATION_NAME.search(no_strings)
+    if m:
+        raise Refused(f"GraphQL document names a mutation-like field `{m.group(0)}`")
+    bare = _COMMENT.sub(" ", no_strings)
+    depth, expect_def = 0, True
+    for t in re.findall(r"[{}()]|[A-Za-z_][A-Za-z0-9_]*", bare):
+        if t in ("{", "("):
+            depth += 1
+            expect_def = False
+        elif t in ("}", ")"):
+            depth -= 1
+            if depth < 0:
+                raise Refused("GraphQL document is not balanced")
+            if depth == 0 and t == "}":
+                expect_def = True
+        elif depth == 0 and expect_def:
+            if t not in ("query", "fragment"):
+                raise Refused(f"GraphQL top-level `{t}` is not a query or fragment")
+            expect_def = False
+    if depth != 0:
+        raise Refused("GraphQL document is not balanced")
+    if "{" not in bare:
+        raise Refused("GraphQL document without a selection set")
+
+
+_PROJECT_PATH = re.compile(r"^/(orgs/[^/]+/projects|users/[^/]+/projects|projects)(/|$|V2)", re.IGNORECASE)
+
+
+def check_request(method: str, url: str, body) -> None:
+    """The last gate: every request passes here right before it is sent."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or u.hostname != API_HOST or u.port not in (None, 443) or u.username or u.password:
+        raise Refused(f"host not allowed: {url}")
+    path = urllib.parse.unquote(u.path)
+    if method == "GET":
+        if body is not None:
+            raise Refused("GET with a body")
+        return
+    if _PROJECT_PATH.match(path):
+        raise Refused(f"{method} on a project path: board writes are forbidden")
+    if method != "POST" or path != "/graphql" or u.query:
+        raise Refused(f"{method} {path} is a write or not allowed")
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        raise Refused("GraphQL payload is not JSON") from None
+    if not isinstance(payload, dict):
+        raise Refused("GraphQL payload is not one object (no batching)")
+    if set(payload) - {"query", "variables"}:
+        raise Refused("GraphQL payload with keys other than query/variables")
+    doc = payload.get("query")
+    if doc not in BUILTIN_QUERIES.values():
+        raise Refused("GraphQL document is not one of the built-in queries")
+    check_graphql(doc)
+    variables = payload.get("variables") or {}
+    if not isinstance(variables, dict):
+        raise Refused("GraphQL variables are not an object")
+    for k, v in variables.items():
+        want = ALLOWED_VARIABLES.get(k)
+        if want is None or not isinstance(v, want) or isinstance(v, bool):
+            raise Refused(f"GraphQL variable {k!r} not allowed")
+
+
+# ---------------------------------------------------------------- transport
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # handled in send(), where the guard sees it
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def transport(method: str, url: str, headers: dict, body):
+    """One HTTP exchange; returns (status, headers, bytes). Replaced in tests."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with _opener.open(req, timeout=60) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers or {}), e.read()
+
+
+def send(method: str, url: str, token: str, body=None, _hops: int = 0):
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        body = json.dumps(body).encode()
+    check_request(method, url, body)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": NAME,
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    status, rheaders, data = transport(method, url, headers, body)
+    log(method, url, status)
+    if status in (301, 302, 303, 307, 308):
+        loc = {k.lower(): v for k, v in rheaders.items()}.get("location", "")
+        target = urllib.parse.urljoin(url, loc)
+        if method != "GET" or _hops >= 3:
+            raise Refused(f"redirect not followed: {method} {url} -> {target}")
+        check_request("GET", target, None)
+        return send("GET", target, token, None, _hops + 1)
+    if status >= 400:
+        msg = data.decode(errors="replace")[:500]
+        raise RuntimeError(f"HTTP {status} {method} {url}: {msg}")
+    return status, rheaders, json.loads(data or b"null")
+
+
+def api_url(path: str, params: dict | None = None) -> str:
+    url = API + "/" + path.lstrip("/")
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    return url
+
+
+def _next_link(headers: dict):
+    link = {k.lower(): v for k, v in headers.items()}.get("link", "")
+    m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+    return m.group(1) if m else None
+
+
+def get_all(path: str, token: str, limit: int = 10_000):
+    url, out = api_url(path, {"per_page": 100}), []
+    while url and len(out) < limit:
+        _, headers, data = send("GET", url, token)
+        out.extend(data if isinstance(data, list) else [data])
+        url = _next_link(headers)
+    return out[:limit]
+
+
+def graphql(token: str, name: str, variables: dict):
+    body = {"query": BUILTIN_QUERIES[name], "variables": variables}
+    _, _, data = send("POST", API + "/graphql", token, body)
+    if not isinstance(data, dict) or "data" not in data:
+        raise RuntimeError("GraphQL answer without data")
+    if data.get("errors"):
+        raise RuntimeError("GraphQL errors: " + json.dumps(data["errors"])[:500])
+    return data["data"]
+
+
+# ---------------------------------------------------------------- verbs
+
+
+def _repo(s: str) -> str:
+    if not REPO_RE.match(s) or ".." in s:
+        raise Refused(f"not OWNER/REPO: {s}")
+    return s
+
+
+def _org(s: str) -> str:
+    if not ORG_RE.match(s):
+        raise Refused(f"not an org login: {s}")
+    return s
+
+
+def _project(data: dict, org: str, number: int) -> dict:
+    proj = (data.get("organization") or {}).get("projectV2")
+    if proj is None:
+        raise RuntimeError(f"project {org}/{number} not visible to this token")
+    return proj
+
+
+def _flatten_fields(values: dict) -> dict:
+    fields = {}
+    for v in values["nodes"]:
+        name = (v.get("field") or {}).get("name")
+        if not name:
+            continue
+        val = next((v[k] for k in ("name", "text", "date", "number", "title") if k in v), None)
+        if "milestone" in v:
+            val = (v["milestone"] or {}).get("title")
+        fields[name] = val
+    return fields
+
+
+def issue_fields(token: str, repo: str, number: int):
+    owner, name = _repo(repo).split("/")
+    data = graphql(token, "issue-fields", {"owner": owner, "repo": name, "number": number})
+    issue = (data.get("repository") or {}).get("issue")
+    if issue is None:
+        raise RuntimeError(f"issue {repo}#{number} not visible to this token")
+    for k in ("assignees", "labels"):
+        issue[k] = [n.get("login") or n.get("name") for n in issue[k]["nodes"]]
+    issue["subIssues"] = issue["subIssues"]["nodes"]
+    for sub in issue["subIssues"]:
+        sub["assignees"] = [n["login"] for n in sub["assignees"]["nodes"]]
+    projects = []
+    for item in issue.pop("projectItems")["nodes"]:
+        p = item["project"]
+        projects.append(
+            {
+                "org": (p.get("owner") or {}).get("login"),
+                "number": p["number"],
+                "title": p["title"],
+                "fields": _flatten_fields(item["fieldValues"]),
+            }
+        )
+    issue["projects"] = projects
+    return issue
+
+
+def project_items(token: str, org: str, number: int, limit: int):
+    items, after = [], None
+    while len(items) < limit:
+        proj = _project(graphql(token, "project-items", {"org": org, "n": number, "after": after}), org, number)
+        page = proj["items"]
+        for node in page["nodes"]:
+            node["fields"] = _flatten_fields(node.pop("fieldValues"))
+            items.append(node)
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    return items[:limit]
+
+
+def search(token: str, query: str, limit: int):
+    out, url = [], api_url("search/issues", {"q": query, "per_page": 100})
+    while url and len(out) < limit:
+        _, headers, data = send("GET", url, token)
+        out.extend(data.get("items", []))
+        url = _next_link(headers)
+    return out[:limit]
+
+
+def whoami(token: str):
+    _, headers, data = send("GET", api_url("user"), token)
+    h = {k.lower(): v for k, v in headers.items()}
+    out = {"login": data.get("login")}
+    if "x-oauth-scopes" in h:
+        scopes = [s.strip() for s in h["x-oauth-scopes"].split(",") if s.strip()]
+        writes = [s for s in scopes if WRITE_SCOPES.match(s)]
+        out.update({"kind": "classic", "scopes": scopes, "write_scopes": writes})
+    else:
+        writes = None
+        out.update({"kind": "fine-grained or app", "scopes": None, "write_scopes": None})
+    if writes:
+        bar = "!" * 72
+        print(
+            f"{bar}\n{NAME}: WARNING: this token can WRITE ({', '.join(writes)}).\n"
+            f"{NAME} refuses writes, but the token itself does not; a read-only token is the real guard.\n{bar}",
+            file=sys.stderr,
+        )
+    elif writes is None:
+        print(
+            f"{NAME}: note: no X-OAuth-Scopes header (fine-grained token?); its permissions are not visible "
+            "here. Check on GitHub that it has read-only access only.",
+            file=sys.stderr,
+        )
+    return out
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    global VERB
+    argv = sys.argv[1:] if argv is None else argv
+    p = argparse.ArgumentParser(prog=NAME, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="verb", required=True)
+    sub.add_parser("whoami")
+    for name in ("project-fields", "project-items"):
+        s = sub.add_parser(name)
+        s.add_argument("org")
+        s.add_argument("number", type=int)
+        if name == "project-items":
+            s.add_argument("--max", type=int, default=10_000)
+    for name in ("issue", "comments", "sub-issues", "issue-fields"):
+        s = sub.add_parser(name)
+        s.add_argument("repo")
+        s.add_argument("number", type=int)
+    s = sub.add_parser("search")
+    s.add_argument("query")
+    s.add_argument("--max", type=int, default=1000)
+    a = p.parse_args(argv)
+    VERB = a.verb
+
+    try:
+        token = read_token()
+        if a.verb == "whoami":
+            out = whoami(token)
+        elif a.verb == "project-fields":
+            out = _project(graphql(token, "project-fields", {"org": _org(a.org), "n": a.number}), a.org, a.number)
+        elif a.verb == "project-items":
+            out = project_items(token, _org(a.org), a.number, a.max)
+        elif a.verb == "issue":
+            out = send("GET", api_url(f"repos/{_repo(a.repo)}/issues/{a.number}"), token)[2]
+        elif a.verb == "issue-fields":
+            out = issue_fields(token, a.repo, a.number)
+        elif a.verb == "comments":
+            out = get_all(f"repos/{_repo(a.repo)}/issues/{a.number}/comments", token)
+        elif a.verb == "sub-issues":
+            out = get_all(f"repos/{_repo(a.repo)}/issues/{a.number}/sub_issues", token)
+        elif a.verb == "search":
+            out = search(token, a.query, a.max)
+    except Refused as e:
+        print(f"{NAME}: refused: {e}", file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"{NAME}: {e}", file=sys.stderr)
+        return 1
+    json.dump(out, sys.stdout, indent=1)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
