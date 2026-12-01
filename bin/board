@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -576,6 +577,15 @@ MANUAL = {  # not set by the plan: by hand, with why
 }
 
 
+REMOTE_NOTE = re.compile(r"^<!-- remote:.*?-->\s*", re.DOTALL)
+
+
+def board_body_text(card: dict) -> str:
+    """The issue body a card holds: its `## Board body` section without the leading remote note."""
+    text = REMOTE_NOTE.sub("", card["sections"].get("Board body", ""))
+    return "" if text == "(empty)" else text
+
+
 def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: dict | None = None) -> tuple:
     """(ops, manual, notes) for one source. cards/mirror: path -> text; blobs: path -> git blob id
     of the committed card, which the laptop reads the body from (the plan carries no content)."""
@@ -786,10 +796,25 @@ def plan_ops(src: Source, cards: dict, mirror: dict, proj: dict | None, blobs: d
                 )
             # local: children become sub-issues through their own create --parent
         t_new, t_old = new["sections"].get("tl;dr", ""), old["sections"].get("tl;dr", "")
-        if t_new and t_new != t_old and t_new != PLACEHOLDER_TLDR:
-            remote = old["sections"].get("Board body", "")
-            remote = re.sub(r"^<!-- remote:.*?-->\s*", "", remote, flags=re.DOTALL)
-            remote = "" if remote == "(empty)" else remote
+        remote = board_body_text(old)
+        local_body = board_body_text(new)
+        if local_body != remote:
+            # the card's Board body was edited: the whole issue body becomes it (with the tl;dr in its
+            # atc:card section if the tl;dr was written); guarded by the body GitHub had at the pull
+            op(
+                f"{label}: body: replace the whole issue body with the card's Board body"
+                + (" (and the tl;dr in its atc:card section)" if t_new and t_new != PLACEHOLDER_TLDR else ""),
+                "issue",
+                "edit",
+                str(n),
+                "-R",
+                R,
+                "--body-file",
+                "-",
+                body={"mode": "full"},
+                expect={"repo": R, "number": n, "body_sha256": body_sha(remote)},
+            )
+        elif t_new and t_new != t_old and t_new != PLACEHOLDER_TLDR:
             op(
                 f"{label}: body: put the card's tl;dr in the atc:card section (rest of the body unchanged)",
                 "issue",
@@ -836,6 +861,7 @@ def cmd_plan(a) -> int:
     plan = {
         "version": 2,
         "workboard": git("rev-parse", "HEAD", cwd=WORKTREE),
+        "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sources": {},
         "ops": [],
         "manual": [],
@@ -998,6 +1024,143 @@ def cmd_pull(a) -> int:
     return worst
 
 
+# ---------------------------------------------------------------- update (the card-update skill's one call)
+
+PUSH_REMOTE = os.environ.get("BOARD_PUSH_REMOTE", "benomatic42")
+ATC_BIN = os.environ.get("BOARD_ATC", str(HERE / "atc"))
+
+
+def _quiet(fn, *args):
+    """Run a board command, its output captured: (exit code, output)."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(out):
+        try:
+            code = fn(*args)
+        except RuntimeError as e:
+            print(f"board: {e}")
+            code = 1
+    return code, out.getvalue()
+
+
+def notify_owner(title: str, body: str) -> str:
+    """A Kind: question in atc/ for the owner; never blocks the caller. Returns the note's commit."""
+    r = subprocess.run(
+        [ATC_BIN, "note", "atc", title, "--as", AGENT, "--allow-bare"],
+        input=body,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "TASKS_DIR": str(TASKS)},
+    )
+    if r.returncode != 0:
+        return f"(could not file the question: {r.stderr.strip()})"
+    todo = TASKS / "atc" / "TODO.md"
+    text = todo.read_text()
+    head = re.compile(rf"^(## \d{{4}}-\d{{2}}-\d{{2}}: {re.escape(title)}\n\nStatus: open\n)", re.MULTILINE)
+    todo.write_text(head.sub(lambda m: m.group(1) + "Kind: question\n", text, count=1))
+    subprocess.run(
+        [ATC_BIN, "commit", "atc/TODO.md", "-m", f"chore(tasks): {title[:60]}: Kind: question", "--as", AGENT],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "TASKS_DIR": str(TASKS)},
+    )
+    return r.stdout.split()[0] if r.stdout.strip() else ""
+
+
+def publish() -> str:
+    """Push main and workboard to the owner's remote; check both arrived. A line for the report."""
+    r = subprocess.run(
+        ["git", "-C", str(TASKS), "push", "-q", PUSH_REMOTE, "main", BRANCH],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return f"push to {PUSH_REMOTE} FAILED: {r.stderr.strip()}"
+    local = git("rev-parse", "main", BRANCH).split()
+    remote = dict(
+        reversed(line.split("\t"))
+        for line in git("ls-remote", PUSH_REMOTE, "refs/heads/main", f"refs/heads/{BRANCH}").splitlines()
+    )
+    ok = remote.get("refs/heads/main") == local[0] and remote.get(f"refs/heads/{BRANCH}") == local[1]
+    return (
+        f"pushed to {PUSH_REMOTE}: main {local[0][:7]}, {BRANCH} {local[1][:7]} (ls-remote "
+        + ("matches" if ok else f"DIFFERS: {remote}")
+        + ")"
+    )
+
+
+def cmd_update(a) -> int:
+    """Commit card edits on workboard, retire the outstanding plan, then optimistically pull, plan
+    and push. A collision in the pull leaves the plan retired, files a question for the owner, and
+    does not fail the card edit."""
+    if git("rev-parse", "--abbrev-ref", "HEAD", cwd=WORKTREE) != BRANCH:
+        raise RuntimeError(f"{WORKTREE} is not on {BRANCH}")
+    paths = [str(Path(p).resolve().relative_to(WORKTREE)) if Path(p).is_absolute() else p for p in a.paths]
+    for p in paths:
+        if not p.startswith("board/") or p.startswith("board/outbox/"):
+            raise RuntimeError(f"not a card: {p}")
+    changed = git("status", "--porcelain", "--", *paths, cwd=WORKTREE)
+    if not changed:
+        raise RuntimeError("nothing to update: those cards have no changes")
+    plan_file = WORKTREE / "board" / "outbox" / "plan.json"
+    retired = None
+    if plan_file.exists():
+        sha = json.loads(plan_file.read_text()).get("workboard", "unknown")[:7]
+        retired = f"board/outbox/superseded/{sha}.json"
+        (WORKTREE / retired).parent.mkdir(parents=True, exist_ok=True)
+        git("mv", "--", "board/outbox/plan.json", retired, cwd=WORKTREE)
+    git("add", "--", *paths, cwd=WORKTREE)
+    msg = f"board: {a.m}" + (f" (plan {retired.rsplit('/', 1)[1][:-5]} superseded)" if retired else "")
+    git("commit", "-q", "-m", f"{msg}\n\nAgent: {AGENT}", cwd=WORKTREE)
+    print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} {msg}")
+    if a.no_plan:
+        print("no plan rebuilt (--no-plan); the outstanding plan is retired")
+    else:
+        sources = a.sources or default_sources()
+        code, out = _quiet(main, ["pull", "--sources", str(sources)])
+        conflicts = [
+            line.strip() for line in out.splitlines() if "conflicts; aborted" in line or line.startswith("  board/")
+        ]
+        if code != 0:
+            q = notify_owner(
+                f"board: a card update met a collision; plan not rebuilt ({a.m[:50]})",
+                f"{AGENT} updated cards ({', '.join(paths)}) and retired the outstanding plan"
+                f"{' (' + retired + ')' if retired else ''}. The pull before re-planning did not merge "
+                f"cleanly (exit {code}):\n\n"
+                + "\n".join(f"    {c}" for c in conflicts[:10] or out.splitlines()[-5:])
+                + "\n\nThe card edit is in. No plan until the collision is resolved on workboard (take GitHub's side "
+                "or keep the card), then `board plan`.\n\n- [1] take GitHub's side\n- [2] keep the card\n- [3] other…\n",
+            )
+            print(f"collision: the pull did not merge (exit {code}); plan not rebuilt; question for the owner {q}")
+        else:
+            code, out = _quiet(main, ["plan", "--sources", str(sources)])
+            if code != 0 or not plan_file.exists():
+                print("no plan: " + (out.strip().splitlines()[-1] if out.strip() else "nothing to post"))
+            else:
+                git("add", "--", "board/outbox/plan.json", cwd=WORKTREE)
+                plan = json.loads(plan_file.read_text())
+                steps = len({o.get("step") for o in plan["ops"]})
+                git(
+                    "commit",
+                    "-q",
+                    "-m",
+                    f"board: plan {plan['workboard'][:7]} ({steps} steps, {len(plan['ops'])} commands)"
+                    f"\n\nAgent: {AGENT}",
+                    cwd=WORKTREE,
+                )
+                print(
+                    f"plan {plan['workboard'][:7]}: {steps} steps, {len(plan['ops'])} commands (for the owner's push-board)"
+                )
+    if not a.no_push:
+        print(publish())
+    return 0
+
+
 def _changes():
     """bin/board_changes.py (`board changes`, `board seen`), beside this script."""
     import importlib.util
@@ -1026,6 +1189,12 @@ def main(argv=None) -> int:
     s2.add_argument("--sources", type=Path, default=None)
     s3 = sub.add_parser("plan")
     s3.add_argument("--sources", type=Path, default=None)
+    s5 = sub.add_parser("update", help="commit card edits, retire the plan, pull, plan, push (the card-update skill)")
+    s5.add_argument("paths", nargs="+", metavar="CARD")
+    s5.add_argument("-m", required=True, help="what changed, for the commit")
+    s5.add_argument("--sources", type=Path, default=None)
+    s5.add_argument("--no-plan", action="store_true", help="only commit and retire the plan")
+    s5.add_argument("--no-push", action="store_true")
     changes = _changes()
     changes.add_parsers(sub)
     a = p.parse_args(argv)
@@ -1039,6 +1208,8 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "plan":
             return cmd_plan(a)
+        if a.cmd == "update":
+            return cmd_update(a)
         return cmd_pull(a)
     except RuntimeError as e:
         print(f"board: {e}", file=sys.stderr)
