@@ -28,7 +28,7 @@ def load(name, file):
 
 
 b = load("board", "board")
-ss = load("sync_state", "sync-state")
+ss = load("sync_state", "push-board")
 _conf = Path(tempfile.mkdtemp()) / "sync-state.toml"
 _conf.write_text(
     'repos = ["example-org/tracker"]\n\n[project]\nnumber = 7\nowner = "example-org"\ntitle = "Workboard"\n'
@@ -552,6 +552,75 @@ def main():
     check("second plan: nothing to post, no plan.json written", not plan_path.exists() and "nothing to post" in _o)
     if plan_path.exists():
         print("   left:", [op["why"] for op in json.loads(plan_path.read_text())["ops"]])
+
+    # 7. board update: the card-update skill's one call (retire, pull, plan, push)
+    pushr = tmp / "remote.git"
+    sh("init", "-q", "--bare", str(pushr))
+    b.PUSH_REMOTE = str(pushr)
+    (repo / "atc").mkdir(exist_ok=True)
+    (repo / "atc" / "TODO.md").write_text("# atc TODO\n\n---\n")
+    sh("add", "atc/TODO.md")
+    sh("commit", "-qm", "atc topic")
+    c21 = next(wt.glob(f"board/{R}/issue-21--*.md"))
+    c21.write_text(c21.read_text().rstrip("\n") + "\n\n## TODO (@owner)\n\n- one more thing\n")
+    code, o, _e = board(
+        "update", str(c21.relative_to(wt)), "-m", "#21: a TODO section in the body", "--sources", str(sf)
+    )
+    plan = json.loads(plan_path.read_text()) if plan_path.exists() else {"ops": []}
+    full = [op for op in plan["ops"] if op.get("body", {}).get("mode") == "full"]
+    check(
+        "update: card committed, a plan rebuilt with a full-body edit, pushed (ls-remote matches)",
+        code == 0
+        and "plan " in o
+        and len(full) == 1
+        and "ls-remote matches" in o
+        and sh("rev-parse", "workboard").strip() == sh("ls-remote", str(pushr), "refs/heads/workboard").split()[0],
+    )
+    p1 = plan["workboard"]
+    # a second update retires the first plan
+    c20.write_text(c20.read_text().replace("## tl;dr\n\n", "## tl;dr\n\nNow with more.\n", 1))
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: tl;dr", "--sources", str(sf))
+    check(
+        "a second update: the first plan is superseded (kept), a new plan made",
+        (wt / f"board/outbox/superseded/{p1[:7]}.json").exists()
+        and "superseded" in o
+        and json.loads(plan_path.read_text())["workboard"] != p1,
+    )
+    # run the full-body plan on the laptop: GitHub's body becomes the card's Board body
+    laptop_plan.write_text(plan_path.read_text())
+    builtins.input = lambda prompt="": "a"
+    try:
+        code, o, _e = run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
+    finally:
+        builtins.input = builtins_input
+    check(
+        "full body: the issue body is now the card's Board body (TODO section in, tl;dr spliced)",
+        code == 0
+        and "## TODO (@owner)" in GH[21]["body"]
+        and "- one more thing" in GH[21]["body"]
+        and "## Notable Outstanding Issues" in GH[21]["body"],
+    )
+    # a collision: GitHub and the card change the same line; the update lands, the plan does not
+    board("pull", "--sources", str(sf))
+    GH[20]["title"] = "Remote title"
+    c20.write_text(c20.read_text().replace(c20.read_text().splitlines()[0], "# Local title", 1))
+    head = sh("rev-parse", "workboard").strip()
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: title", "--sources", str(sf))
+    todo = (repo / "atc" / "TODO.md").read_text()
+    check(
+        "collision: the card edit is committed, no plan, a question for the owner, exit 0",
+        code == 0
+        and "collision" in o
+        and not plan_path.exists()
+        and sh("rev-parse", "workboard").strip() != head
+        and "# Local title" in c20.read_text()
+        and "met a collision" in todo
+        and "Kind: question" in todo,
+    )
+    check(
+        "the old name sync-state still runs push-board",
+        (BIN / "sync-state").is_symlink() and os.readlink(BIN / "sync-state") == "push-board",
+    )
 
     # ---- sync-state allowlist ---------------------------------------------------------------
     blob = "a" * 40
