@@ -415,6 +415,7 @@ def cmd_status(args):
 
 LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d+[.)])(\s+(?:\[[ xX\d]+\]\s+)?)")
 FENCE = re.compile(r"^\s*(```|~~~)")
+MD_HEADING = re.compile(r"^ {0,3}#{1,6}(\s|$)")
 
 
 def wrap_text(text, width=WIDTH):
@@ -1004,16 +1005,26 @@ def cmd_check(_):
 
 
 def long_lines(text):
-    """Line numbers of prose lines wider than WIDTH: code, tables and unbreakable lines exempt."""
-    out, fence = [], False
+    """Line numbers of prose lines wider than WIDTH, as markdownlint's MD013 (non-strict, with
+    headings, code blocks and tables off) counts them: headings, code and tables are exempt, and
+    so is a line with no space from column WIDTH on (it ends in one long token: a URL, a path).
+    Indented code starts only after a blank line: an indented line under prose or a list item
+    continues it."""
+    out, fence, prev_blank, code = [], False, True, False
     for n, line in enumerate(text.splitlines(), 1):
         if FENCE.match(line):
-            fence = not fence
+            fence, prev_blank = not fence, False
             continue
-        if fence or line.startswith(("    ", "\t")) or line.lstrip().startswith("|") or len(line) <= WIDTH:
+        if fence:
             continue
-        if " " not in line.strip():
-            continue  # one long token (a URL, a path)
+        blank = not line.strip()
+        if not blank:
+            code = line.startswith(("    ", "\t")) and (prev_blank or code)
+        prev_blank = blank
+        if code or len(line) <= WIDTH or line.lstrip().startswith("|") or MD_HEADING.match(line):
+            continue
+        if " " not in line[WIDTH - 1 :]:
+            continue  # ends in one long token
         out.append(n)
     return out
 

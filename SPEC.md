@@ -73,10 +73,12 @@ Status: <status>
 ### Text
 
 Write prose at most 79 columns wide (`WIDTH` in the tool): smaller diffs, and the files read
-well raw. Code blocks, indented code, tables and lines that are one long token (a URL, a path)
-are exempt. The ATC view reflows text to its own width, so a paragraph may be wrapped anywhere
-within the limit. `atc note` and `atc append` wrap the text they are given (paragraphs and list
-items rewrapped, code and tables kept); for text edited by hand, `atc check` reports what is over.
+well raw. Code blocks, indented code, tables, headings and lines that end in one long token
+from column 79 on (a URL, a path) are exempt, as in markdownlint's MD013 with the shared
+config (`~/.config/markdownlint/.markdownlint.yaml`, dotfiles). The ATC view reflows
+text to its own width, so a paragraph may be wrapped anywhere within the limit. `atc note` and
+`atc append` wrap the text they are given (paragraphs and list items rewrapped, code and tables
+kept); for text edited by hand, `atc check` reports what is over.
 
 ### Status
 
@@ -197,7 +199,7 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | command | does |
 | --- | --- |
 | `atc ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
-| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. Also prints `style:` lines, which do not change the exit status: per TODO file, how many prose lines are over 79 columns, and each open question without `- [n]` options. |
+| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. Also prints `style:` lines, which do not change the exit status: per TODO file, how many prose lines are over 79 columns (as markdownlint MD013 counts them, see [Text](#text)), and each open question without `- [n]` options. |
 | `atc claim REF --as NAME` | claims an entry. Do this before you start on it. |
 | `atc release REF --as NAME` | gives a claim back. |
 | `atc done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
