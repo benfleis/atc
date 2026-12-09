@@ -116,6 +116,16 @@ def main():
         (root / "ops/TODO.md").write_text((root / "ops/TODO.md").read_text() + "\n" + "x " * 50 + "\n")
         out = run("check")
         assert "style: ops/TODO.md: 1 lines over 79 columns" in out, out
+        # the same lines as markdownlint's MD013 (non-strict; headings, code blocks, tables off):
+        # counted: an indented line under a list item, a space in column 79; exempt: a heading,
+        # indented code after a blank line, a line ending in a long token from column 79 on
+        extra = (
+            f"\n## {'h ' * 50}\n\n- item\n    {'c ' * 50}\n\n    {'code ' * 20}\n\n"
+            f"{'y' * 78} {'y' * 10}\n{'y' * 77} {'y' * 10}\nsee {'u' * 90}\n"
+        )
+        (root / "ops/TODO.md").write_text((root / "ops/TODO.md").read_text() + extra)
+        out = run("check")
+        assert "style: ops/TODO.md: 3 lines over 79 columns" in out, out
         git("checkout", "--", "ops/TODO.md")
         run("block", "web/2026-10-15: Move CI", "ops/2026-10-14: New runner", "--as", "A1")
         assert "Status: blocked-by ops/2026-10-14: New runner pool\n" in (root / "web/TODO.md").read_text()
